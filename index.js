@@ -652,6 +652,7 @@ function openPanel() {
         return;
     }
     els.root.hidden = false;
+    setFabVisible(false);
     els.search.value = '';
     searchQuery = '';
     showList();
@@ -666,6 +667,7 @@ function closePanel() {
         return;
     }
     els.root.classList.remove('is-open');
+    setFabVisible(true);
     window.setTimeout(() => {
         if (!els.root.classList.contains('is-open')) {
             els.root.hidden = true;
@@ -1123,27 +1125,39 @@ function mountSettingsPanel() {
  * Entry points
  * ------------------------------------------------------------------ */
 
-function mountEntryPoints() {
-    whenElement('#leftSendForm', host => {
-        if (!host || document.getElementById('ttcd-open-button')) {
-            return;
+function mountFloatingButton() {
+    if (document.getElementById('ttcd-fab')) {
+        return;
+    }
+    const button = document.createElement('div');
+    button.id = 'ttcd-fab';
+    button.className = 'ttcd-fab';
+    button.title = '角色卡小库';
+    button.setAttribute('role', 'button');
+    button.setAttribute('aria-label', '打开角色卡小库');
+    button.tabIndex = 0;
+    const icon = document.createElement('i');
+    icon.className = 'fa-solid fa-id-card';
+    button.appendChild(icon);
+    button.addEventListener('click', openPanel);
+    button.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            openPanel();
         }
-        const button = document.createElement('div');
-        button.id = 'ttcd-open-button';
-        button.className = 'fa-solid fa-id-card interactable ttcd-open-button';
-        button.title = '角色卡小库';
-        button.setAttribute('role', 'button');
-        button.setAttribute('aria-label', '打开角色卡小库');
-        button.tabIndex = 0;
-        button.addEventListener('click', openPanel);
-        button.addEventListener('keydown', event => {
-            if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault();
-                openPanel();
-            }
-        });
-        host.insertBefore(button, host.firstChild);
     });
+    document.body.appendChild(button);
+}
+
+function setFabVisible(visible) {
+    const fab = document.getElementById('ttcd-fab');
+    if (fab) {
+        fab.classList.toggle('is-hidden', !visible);
+    }
+}
+
+function mountEntryPoints() {
+    mountFloatingButton();
 
     whenElement('#extensionsMenu', menu => {
         if (!menu || document.getElementById('ttcd-menu-item')) {

@@ -10,8 +10,8 @@
     z-index: 5000;
     display: flex;
     align-items: center;
-    justify-content: center;
-    padding: 16px;
+    justify-content: flex-end;
+    padding: 12px;
     font-family: var(--mainFontFamily, inherit);
     color: var(--SmartThemeBodyColor, #eaeaf0);
     opacity: 0;
@@ -37,19 +37,20 @@
     position: relative;
     display: flex;
     flex-direction: column;
-    width: min(720px, 100%);
-    max-height: min(86vh, 900px);
+    width: min(560px, 100%);
+    height: calc(100vh - 24px);
+    max-height: 900px;
     background: var(--SmartThemeBlurTintColor, rgba(22, 22, 28, 0.97));
     border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.15));
     border-radius: 16px;
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+    box-shadow: -18px 0 48px rgba(0, 0, 0, 0.4);
     overflow: hidden;
-    transform: translateY(10px) scale(0.99);
+    transform: translateX(24px);
     transition: transform 180ms ease;
 }
 
 .ttcd-root.is-open .ttcd-panel {
-    transform: translateY(0) scale(1);
+    transform: translateX(0);
 }
 
 /* ---- header ---- */
@@ -534,9 +535,36 @@
 
 /* ---- input-bar button ---- */
 
-.ttcd-open-button {
-    font-size: 17px;
-    opacity: 0.85;
+.ttcd-fab {
+    position: fixed;
+    right: 0;
+    top: 48%;
+    transform: translateY(-50%);
+    z-index: 4990;
+    width: 36px;
+    height: 46px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.18));
+    border-right: none;
+    border-radius: 12px 0 0 12px;
+    background: var(--SmartThemeBlurTintColor, rgba(22, 22, 28, 0.94));
+    color: var(--SmartThemeBodyColor, #eaeaf0);
+    font-size: 16px;
+    box-shadow: -6px 0 16px rgba(0, 0, 0, 0.28);
+    opacity: 0.92;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+}
+
+.ttcd-fab:active {
+    transform: translateY(-50%) scale(0.96);
+}
+
+.ttcd-fab.is-hidden {
+    display: none;
 }
 
 /* ---- settings drawer ---- */
@@ -555,18 +583,24 @@
 @media (max-width: 720px) {
     .ttcd-root {
         padding: 0;
-        align-items: flex-end;
+        align-items: stretch;
     }
 
     .ttcd-panel {
-        width: 100%;
+        width: 94vw;
         max-height: none;
-        height: 90dvh;
-        border-radius: 18px 18px 0 0;
-        border-left: none;
+        height: 100dvh;
+        border-radius: 18px 0 0 18px;
         border-right: none;
+        border-top: none;
         border-bottom: none;
-        transform: translateY(24px);
+        transform: translateX(30px);
+    }
+
+    .ttcd-fab {
+        width: 34px;
+        height: 44px;
+        font-size: 15px;
     }
 
     .ttcd-head {

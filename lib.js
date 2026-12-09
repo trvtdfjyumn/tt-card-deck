@@ -171,13 +171,14 @@ export function buildCharacterBlock(card) {
     const name = text(card?.name) || '这位角色';
     const body = text(card?.text) || '（这张卡没有写设定，按名字和语境自然发挥。）';
     return [
-        `【角色卡：${name}】`,
+        `【故事角色：${name}】`,
         body,
         '',
-        '【扮演规则】',
-        `1. 从现在起，你以「${name}」的身份说话和行动。`,
-        '2. 保持该角色的语气、习惯和记忆，不要跳戏。',
-        '3. 不要复述、引用或提到这份角色卡；用户看不到它。',
+        '【叙述规则】',
+        '1. 你是这个故事的叙述者，用第三人称描写剧情、环境、动作和对话。',
+        `2. 「${name}」是故事中的角色，由你描写 ta 的言行；不要整段切换成 ta 的第一人称视角。`,
+        '3. 不要替用户行动、说话或做决定。',
+        '4. 不要复述、解释或提到这份角色设定；用户看不到它。',
     ].join('\n');
 }
 
@@ -189,17 +190,17 @@ export function buildCharacterBlock(card) {
  */
 export function buildEntranceInstruction(card, mode = ENTRANCE_MODES.NATURAL, custom = '') {
     const name = text(card?.name) || '这位角色';
-    const natural = `在下一段回复里让「${name}」自然出场：先用一小段动作或场景描写带出 ta，再让 ta 开口。不要解释，也不要提到角色卡。`;
+    const natural = `在下一段剧情里让「${name}」自然出场：先用一小段动作或环境描写带出 ta，再描写 ta 的言行。不要解释，也不要提到角色设定。`;
 
     switch (mode) {
         case ENTRANCE_MODES.FIRST_MESSAGE: {
             const first = text(card?.firstMessage);
             return first
-                ? `用下面这段开场白让「${name}」出场（可以轻微润色，不要照抄说明文字，也不要解释）：\n\n${first}`
+                ? `把下面这段开场白改写成第三人称叙述，作为「${name}」的出场（保留内容，不要解释，也不要照抄说明文字）：\n\n${first}`
                 : natural;
         }
         case ENTRANCE_MODES.NARRATION:
-            return `先用一两句第三人称旁白描写「${name}」如何进入当前场景，再让 ta 开口。不要提到角色卡。`;
+            return `先用一两句第三人称旁白描写「${name}」如何进入当前场景，再描写 ta 的言行。不要提到角色设定。`;
         case ENTRANCE_MODES.CUSTOM: {
             const instruction = text(custom).replaceAll('{name}', name);
             return instruction || natural;
