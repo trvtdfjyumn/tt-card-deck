@@ -533,6 +533,26 @@
     opacity: 0.6;
 }
 
+.ttcd-story-toggle {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin-top: 4px;
+    font-size: 12.5px;
+    line-height: 1.45;
+}
+
+.ttcd-story-toggle input {
+    width: auto;
+    margin: 2px 0 0;
+    flex: 0 0 auto;
+}
+
+.ttcd-badge-image {
+    color: #ffd479;
+    background: rgba(255, 205, 100, 0.16);
+}
+
 .ttcd-preview {
     width: 88px;
     height: 88px;

@@ -258,6 +258,66 @@ function writeActiveId(id) {
     }
 }
 
+function readArmedImage() {
+    try {
+        const armed = ctx?.chatMetadata?.extensions?.[NS]?.armedImage;
+        return armed && typeof armed === 'object' && typeof armed.cardId === 'string' ? armed : null;
+    } catch {
+        return null;
+    }
+}
+
+function writeArmedImage(value) {
+    const metadata = ctx?.chatMetadata;
+    if (!metadata) {
+        return;
+    }
+    if (!metadata.extensions || typeof metadata.extensions !== 'object') {
+        metadata.extensions = {};
+    }
+    const current = metadata.extensions[NS] && typeof metadata.extensions[NS] === 'object'
+        ? metadata.extensions[NS]
+        : {};
+    metadata.extensions[NS] = { ...current, armedImage: value || null };
+    try {
+        (ctx.saveMetadataDebounced || ctx.saveMetadata)?.();
+    } catch (error) {
+        console.warn('[card-deck] saving armed image failed', error);
+    }
+}
+
+function isArmedFor(cardId) {
+    return readArmedImage()?.cardId === cardId;
+}
+
+function armImage(card, image) {
+    if (!card || !image) {
+        return;
+    }
+    const index = card.images.findIndex(item => item === image);
+    writeArmedImage({
+        cardId: card.id,
+        imageKey: image.key || null,
+        imageIndex: index >= 0 ? index : Math.max(0, Number(card.activeImage) || 0),
+    });
+    renderList();
+    toast('已开启：下一条消息会带上这张图');
+}
+
+function disarmImage(silent = false) {
+    if (!readArmedImage()) {
+        return;
+    }
+    writeArmedImage(null);
+    renderList();
+    if (els.imageStory && editing && isArmedFor(editing.id) === false) {
+        els.imageStory.checked = false;
+    }
+    if (!silent) {
+        toast('已关闭图片参与剧情');
+    }
+}
+
 function syncActiveCard() {
     const id = readActiveId();
     const card = id ? findCard(id) : null;
@@ -504,46 +564,6 @@ async function uploadImageFor(card, image) {
     return data.path;
 }
 
-async function sendCharacterImage(card) {
-    const image = activeImageOf(card);
-    if (!image) {
-        return false;
-    }
-    const url = await uploadImageFor(card, image);
-    const message = {
-        name: ctx.name1 || 'You',
-        is_user: true,
-        is_system: false,
-        send_date: Date.now(),
-        mes: '（角色形象参考）',
-        extra: {
-            media: [{ url, type: 'image', title: card.name, source: 'upload' }],
-            inline_image: true,
-        },
-    };
-    ctx.chat.push(message);
-    const messageId = ctx.chat.length - 1;
-    try {
-        await ctx.saveChat?.();
-    } catch (error) {
-        console.warn('[card-deck] saveChat failed', error);
-    }
-    try {
-        ctx.addOneMessage?.(message);
-    } catch (error) {
-        console.warn('[card-deck] addOneMessage failed', error);
-    }
-    try {
-        await ctx.eventSource?.emit?.(ctx.eventTypes?.MESSAGE_SENT, messageId);
-    } catch (error) {
-        console.warn('[card-deck] MESSAGE_SENT emit failed', error);
-    }
-    if (ctx.powerUserSettings?.media_inlining === false) {
-        toast('图片已发出，但「媒体内联」关着，模型可能看不到图');
-    }
-    return true;
-}
-
 async function normalizeImage(file) {
     if (!file) {
         throw new Error('没有选择图片');
@@ -664,6 +684,10 @@ function buildPanel() {
                     <button type="button" class="ttcd-btn" data-act="pick-images"><i class="fa-solid fa-images"></i><span>加图片</span></button>
                     <span class="ttcd-gallery-count" id="ttcd-gallery-count"></span>
                 </div>
+                <label class="checkbox_label ttcd-story-toggle">
+                    <input type="checkbox" id="ttcd-image-story">
+                    <span>图片参与剧情（保存后，下一条消息自动带图）</span>
+                </label>
             </div>
             <p class="ttcd-note">可以放多张图，点缩略图切换当前图；列表里也能直接「换图」。上场后角色卡只注入给 AI，不会作为消息出现在聊天里；图片只在本地面板用，不发给模型。</p>
         </div>
@@ -700,6 +724,7 @@ function buildPanel() {
         custom: root.querySelector('#ttcd-custom'),
         gallery: root.querySelector('#ttcd-gallery'),
         galleryCount: root.querySelector('#ttcd-gallery-count'),
+        imageStory: root.querySelector('#ttcd-image-story'),
         delete: root.querySelector('#ttcd-delete'),
         toast: root.querySelector('#ttcd-toast'),
         fileImages: root.querySelector('#ttcd-file-images'),
@@ -744,7 +769,7 @@ function bindPanelEvents() {
             const row = actionEl.closest('.ttcd-card');
             const card = row ? findCard(row.dataset.id) : null;
             if (card) {
-                bringIn(card, actionEl.dataset.withImage === '1');
+                bringIn(card);
             }
         } else if (action === 'cycle-image') {
             const row = actionEl.closest('.ttcd-card');
@@ -886,6 +911,7 @@ function openEditor(card) {
     els.custom.value = editing.entrance?.custom || '';
     syncEntranceFields();
     els.delete.hidden = !card;
+    els.imageStory.checked = Boolean(card && isArmedFor(card.id));
     els.root.dataset.view = 'editor';
     renderGallery();
     els.editor.scrollTop = 0;
@@ -1017,6 +1043,12 @@ function renderCardRow(card) {
         badge.textContent = '在场';
         nameLine.appendChild(badge);
     }
+    if (isArmedFor(card.id)) {
+        const badge = document.createElement('span');
+        badge.className = 'ttcd-badge ttcd-badge-image';
+        badge.textContent = '图待发';
+        nameLine.appendChild(badge);
+    }
     const desc = document.createElement('div');
     desc.className = 'ttcd-card-desc';
     desc.textContent = previewText(card.text) || '（还没写设定）';
@@ -1030,12 +1062,8 @@ function renderCardRow(card) {
         'bring-in',
         isActive ? '让这张卡再出场一次' : '让这个角色上场',
     );
-    bring.dataset.withImage = '0';
     bring.classList.add('ttcd-btn-primary');
-    const bringWithImage = makeButton('带图', 'fa-image', 'bring-in', '把当前这张图和角色卡一起发给 AI');
-    bringWithImage.dataset.withImage = '1';
-    bringWithImage.disabled = card.images.length === 0;
-    actions.append(bring, bringWithImage);
+    actions.appendChild(bring);
 
     if (card.images.length > 1) {
         const cycle = document.createElement('span');
@@ -1197,6 +1225,12 @@ async function saveEditor() {
         applyCharacterPrompt(record);
     }
 
+    if (record.images.length && els.imageStory.checked) {
+        armImage(record, activeImageOf(record));
+    } else if (readArmedImage()?.cardId === record.id) {
+        disarmImage(true);
+    }
+
     clearPendingUrls();
     toast(isNew ? '角色卡已保存' : '已更新');
     showList();
@@ -1248,7 +1282,7 @@ async function confirmDialog(text) {
  * Bring the character in
  * ------------------------------------------------------------------ */
 
-async function bringIn(card, withImage = false) {
+async function bringIn(card) {
     if (entering) {
         toast('正在准备出场，稍等');
         return;
@@ -1273,7 +1307,7 @@ async function bringIn(card, withImage = false) {
     }
 
     const direction = mode === ENTRANCE_MODES.INPUT ? readPlayerInput() : '';
-    const wantsImage = withImage && card.images.length > 0;
+    const waitForImage = isArmedFor(card.id);
 
     entering = true;
     try {
@@ -1284,46 +1318,32 @@ async function bringIn(card, withImage = false) {
         renderList();
         closePanel();
 
-        if (wantsImage) {
-            try {
-                await sendCharacterImage(card);
-            } catch (error) {
-                console.error('[card-deck] sending character image failed', error);
-                toast(`图片没发出去：${shortError(error)}`);
-            }
-            if (settings.autoGenerate) {
-                generateEntrance(card, direction);
-            } else {
-                toast(`图和「${card.name}」已就位，等你下次发言时出场`);
-            }
-            return;
-        }
-
-        if (settings.autoGenerate) {
+        if (settings.autoGenerate && !waitForImage) {
             generateEntrance(card, direction);
             return;
         }
 
-        if (mode === ENTRANCE_MODES.INPUT) {
-            const instruction = buildEntranceInstruction(
-                card,
-                mode,
-                card.entrance?.custom,
-                direction,
+        const instruction = buildEntranceInstruction(
+            card,
+            mode,
+            card.entrance?.custom,
+            direction,
+        );
+        try {
+            ctx.setExtensionPrompt(
+                KEY_ENTRANCE,
+                instruction,
+                POSITION_IN_CHAT,
+                ENTRANCE_DEPTH,
+                false,
+                ROLE_SYSTEM,
             );
-            try {
-                ctx.setExtensionPrompt(
-                    KEY_ENTRANCE,
-                    instruction,
-                    POSITION_IN_CHAT,
-                    ENTRANCE_DEPTH,
-                    false,
-                    ROLE_SYSTEM,
-                );
-            } catch (error) {
-                console.warn('[card-deck] injecting entrance prompt failed', error);
-            }
-            toast(`「${card.name}」已上场，下次回复会按输入框内容出场`);
+        } catch (error) {
+            console.warn('[card-deck] injecting entrance prompt failed', error);
+        }
+
+        if (waitForImage) {
+            toast(`「${card.name}」已上场；下一条消息会带上图，角色在那条回复里出场`);
         } else {
             toast(`「${card.name}」已上场，等你下次发言时出场`);
         }
@@ -1502,6 +1522,67 @@ function mountEntryPoints() {
 }
 
 /* ------------------------------------------------------------------ *
+ * Attach the armed image to the next user message
+ * ------------------------------------------------------------------ */
+
+async function onMessageSent(messageId) {
+    const armed = readArmedImage();
+    if (!armed || !ctx) {
+        return;
+    }
+    const card = findCard(armed.cardId);
+    if (!card) {
+        disarmImage(true);
+        return;
+    }
+
+    const index = Number(messageId);
+    const message = Number.isInteger(index)
+        ? ctx.chat?.[index]
+        : ctx.chat?.[ctx.chat.length - 1];
+    if (!message || !message.is_user) {
+        return;
+    }
+    if (Array.isArray(message.extra?.media) && message.extra.media.length) {
+        disarmImage(true);
+        return;
+    }
+
+    let image = null;
+    if (armed.imageKey) {
+        image = card.images.find(item => item.key === armed.imageKey) || null;
+    }
+    if (!image && Number.isInteger(armed.imageIndex)) {
+        image = card.images[armed.imageIndex] || null;
+    }
+    if (!image) {
+        image = activeImageOf(card);
+    }
+    if (!image) {
+        disarmImage(true);
+        return;
+    }
+
+    try {
+        const url = await uploadImageFor(card, image);
+        message.extra = message.extra || {};
+        message.extra.media = [{ url, type: 'image', title: card.name, source: 'upload' }];
+        message.extra.inline_image = true;
+        await ctx.saveChat?.();
+        if (ctx.powerUserSettings?.media_inlining === false) {
+            toast('图片已随消息发出，但「媒体内联」关着，模型可能看不到');
+        } else {
+            toast('图片已随这条消息发给 AI');
+        }
+    } catch (error) {
+        console.error('[card-deck] attaching image to message failed', error);
+        toast(`图片没带上：${shortError(error)}`);
+    } finally {
+        disarmImage(true);
+    }
+}
+
+/* ------------------------------------------------------------------ *
  * Chat lifecycle
  * ------------------------------------------------------------------ */
 
@@ -1519,6 +1600,9 @@ function bindChatEvents() {
             ctx.eventSource.on(ctx.eventTypes.MESSAGE_RECEIVED, () => {
                 clearEntrancePrompt();
             });
+        }
+        if (ctx.eventTypes?.MESSAGE_SENT) {
+            ctx.eventSource.on(ctx.eventTypes.MESSAGE_SENT, onMessageSent);
         }
     } catch (error) {
         console.warn('[card-deck] binding chat events failed', error);
