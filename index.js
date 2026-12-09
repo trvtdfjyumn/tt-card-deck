@@ -2,13 +2,16 @@
  * Card Deck — 角色卡小库
  *
  * A small local character-card shelf for TauriTavern (and SillyTavern):
- * write a card, attach an image, then drop the card into the current chat
- * with one tap — optionally with the image attached for vision models.
+ * write a card, attach a cover image, then bring the character into the
+ * current scene. The card is injected into the model context invisibly,
+ * and the AI's next reply is the character's entrance.
  */
 
 import {
     DEFAULT_SETTINGS,
-    composeMessage,
+    ENTRANCE_MODES,
+    buildCharacterBlock,
+    buildEntranceInstruction,
     extFromMime,
     extractPngCard,
     normalizeTavernCard,
@@ -17,6 +20,12 @@ import {
 
 const NS = 'card-deck';
 const LS_PREFIX = 'carddeck.';
+const KEY_CHARACTER = 'card-deck.character';
+const KEY_ENTRANCE = 'card-deck.entrance';
+const POSITION_IN_CHAT = 1;
+const CHARACTER_DEPTH = 4;
+const ENTRANCE_DEPTH = 0;
+const ROLE_SYSTEM = 0;
 const MAX_IMAGE_EDGE = 1024;
 const IMAGE_QUALITY = 0.86;
 const MAX_ORIGINAL_BYTES = 2.5 * 1024 * 1024;
@@ -26,17 +35,17 @@ let ctx = null;
 let store = null;
 let cards = [];
 let settings = { ...DEFAULT_SETTINGS };
+let activeCardId = null;
 let editing = null;
 let pendingBlob = null;
 let pendingRemoveImage = false;
 let searchQuery = '';
-let busy = false;
+let generating = false;
 let els = {};
 let toastTimer = null;
 let previewObjectUrl = null;
 let previewSeq = 0;
 
-const uploadCache = new Map();
 const imageUrlCache = new Map();
 
 /* ------------------------------------------------------------------ *
@@ -67,6 +76,9 @@ async function boot() {
     buildPanel();
     mountEntryPoints();
     mountSettingsPanel();
+    bindChatEvents();
+
+    window.setTimeout(syncActiveCard, 400);
 }
 
 function waitFor(getter, timeout = 15000, step = 100) {
@@ -169,11 +181,17 @@ function isCardRecord(value) {
 
 function normalizeRecord(value) {
     const now = Date.now();
+    const entrance = value.entrance && typeof value.entrance === 'object' ? value.entrance : {};
     return {
         id: value.id,
         name: value.name,
         text: typeof value.text === 'string' ? value.text : '',
         image: value.image && typeof value.image === 'object' ? value.image : null,
+        firstMessage: typeof value.firstMessage === 'string' ? value.firstMessage : '',
+        entrance: {
+            mode: Object.values(ENTRANCE_MODES).includes(entrance.mode) ? entrance.mode : ENTRANCE_MODES.NATURAL,
+            custom: typeof entrance.custom === 'string' ? entrance.custom : '',
+        },
         createdAt: Number(value.createdAt) || now,
         updatedAt: Number(value.updatedAt) || Number(value.createdAt) || now,
     };
@@ -188,7 +206,117 @@ async function persistSettings() {
 }
 
 /* ------------------------------------------------------------------ *
- * Images
+ * Chat metadata — which card is in the scene for this chat
+ * ------------------------------------------------------------------ */
+
+function readActiveId() {
+    try {
+        return ctx?.chatMetadata?.extensions?.[NS]?.activeCardId || null;
+    } catch {
+        return null;
+    }
+}
+
+function writeActiveId(id) {
+    const metadata = ctx?.chatMetadata;
+    if (!metadata) {
+        return;
+    }
+    if (!metadata.extensions || typeof metadata.extensions !== 'object') {
+        metadata.extensions = {};
+    }
+    const current = metadata.extensions[NS] && typeof metadata.extensions[NS] === 'object'
+        ? metadata.extensions[NS]
+        : {};
+    metadata.extensions[NS] = { ...current, activeCardId: id || null };
+    try {
+        (ctx.saveMetadataDebounced || ctx.saveMetadata)?.();
+    } catch (error) {
+        console.warn('[card-deck] saving chat metadata failed', error);
+    }
+}
+
+function syncActiveCard() {
+    const id = readActiveId();
+    let card = id ? findCard(id) : null;
+    if (id && !card) {
+        writeActiveId(null);
+    }
+    activeCardId = card?.id || null;
+    applyCharacterPrompt(card);
+    renderActiveBanner();
+    renderList();
+}
+
+/* ------------------------------------------------------------------ *
+ * Invisible prompt injection
+ * ------------------------------------------------------------------ */
+
+function applyCharacterPrompt(card) {
+    if (!ctx?.setExtensionPrompt) {
+        return;
+    }
+    try {
+        ctx.setExtensionPrompt(
+            KEY_CHARACTER,
+            card ? buildCharacterBlock(card) : '',
+            card ? POSITION_IN_CHAT : -1,
+            card ? CHARACTER_DEPTH : 0,
+            false,
+            ROLE_SYSTEM,
+        );
+    } catch (error) {
+        console.warn('[card-deck] injecting character prompt failed', error);
+    }
+}
+
+function clearEntrancePrompt() {
+    try {
+        ctx?.setExtensionPrompt?.(KEY_ENTRANCE, '', -1, 0, false, ROLE_SYSTEM);
+    } catch (error) {
+        console.warn('[card-deck] clearing entrance prompt failed', error);
+    }
+}
+
+function generateEntrance(card) {
+    if (generating) {
+        toast('正在生成，稍等一下');
+        return;
+    }
+    if (!ctx?.generate) {
+        toast('当前环境不能生成回复');
+        return;
+    }
+
+    generating = true;
+    const instruction = buildEntranceInstruction(card, card.entrance?.mode, card.entrance?.custom);
+    try {
+        ctx.setExtensionPrompt?.(
+            KEY_ENTRANCE,
+            instruction,
+            POSITION_IN_CHAT,
+            ENTRANCE_DEPTH,
+            false,
+            ROLE_SYSTEM,
+        );
+    } catch (error) {
+        console.warn('[card-deck] injecting entrance prompt failed', error);
+    }
+
+    Promise.resolve()
+        .then(() => ctx.generate('normal'))
+        .catch(error => {
+            console.error('[card-deck] entrance generation failed', error);
+            toast(`出场失败：${shortError(error)}`);
+        })
+        .finally(() => {
+            generating = false;
+            clearEntrancePrompt();
+        });
+}
+
+/* ------------------------------------------------------------------ *
+ * Images (cover only)
  * ------------------------------------------------------------------ */
 
 async function getCardBlob(card) {
@@ -265,11 +393,6 @@ function blobToDataUrl(blob) {
     });
 }
 
-async function blobToBase64(blob) {
-    const dataUrl = await blobToDataUrl(blob);
-    return dataUrl.slice(dataUrl.indexOf(',') + 1);
-}
-
 async function normalizeImage(file) {
     if (!file) {
         throw new Error('没有选择图片');
@@ -306,54 +429,6 @@ async function normalizeImage(file) {
     return file;
 }
 
-async function uploadImage(card, blob) {
-    const requestHeaders = ctx?.getRequestHeaders
-        ? ctx.getRequestHeaders()
-        : { 'Content-Type': 'application/json' };
-    const response = await fetch('/api/images/upload', {
-        method: 'POST',
-        headers: requestHeaders,
-        body: JSON.stringify({
-            image: await blobToBase64(blob),
-            format: extFromMime(blob.type),
-            ch_name: NS,
-            filename: `card_${card.id}`,
-        }),
-    });
-    if (!response.ok) {
-        throw new Error(`上传图片失败（HTTP ${response.status}）`);
-    }
-    const data = await response.json().catch(() => null);
-    if (!data?.path) {
-        throw new Error('上传图片失败（没有返回路径）');
-    }
-    return data.path;
-}
-
-async function ensureImageUrl(card) {
-    if (!card.image) {
-        return '';
-    }
-    const cacheKey = `${card.id}:${card.updatedAt}`;
-    if (uploadCache.has(cacheKey)) {
-        return uploadCache.get(cacheKey);
-    }
-    const blob = await getCardBlob(card);
-    if (!blob) {
-        return '';
-    }
-    let url = '';
-    try {
-        url = await uploadImage(card, blob);
-    } catch (error) {
-        console.warn('[card-deck] upload failed, using data URL', error);
-        toast('图片上传失败，改用内嵌图片');
-        url = await blobToDataUrl(blob);
-    }
-    uploadCache.set(cacheKey, url);
-    return url;
-}
-
 /* ------------------------------------------------------------------ *
  * UI — panel
  * ------------------------------------------------------------------ */
@@ -380,6 +455,14 @@ function buildPanel() {
         </div>
     </header>
 
+    <div class="ttcd-active" id="ttcd-active" hidden>
+        <div class="ttcd-active-main"><i class="fa-solid fa-user-check"></i><span>在场：<b id="ttcd-active-name"></b></span></div>
+        <div class="ttcd-active-actions">
+            <button type="button" class="ttcd-btn ttcd-btn-small" data-act="reenter" title="让 ta 再出场一次"><i class="fa-solid fa-rotate-right"></i><span>再出场</span></button>
+            <button type="button" class="ttcd-btn ttcd-btn-small ttcd-btn-ghost" data-act="remove-active" title="撤下这张角色卡"><i class="fa-solid fa-xmark"></i><span>撤下</span></button>
+        </div>
+    </div>
+
     <div class="ttcd-view ttcd-view-list" data-view="list">
         <div class="ttcd-toolbar">
             <input id="ttcd-search" class="ttcd-input" type="search" placeholder="搜名字或设定…" autocomplete="off">
@@ -404,7 +487,20 @@ function buildPanel() {
             </label>
             <label class="ttcd-field">
                 <span>设定 / 角色卡正文</span>
-                <textarea id="ttcd-text" class="ttcd-input ttcd-textarea" rows="9" placeholder="随便写：性格、外貌、说话方式、背景故事、开场白……"></textarea>
+                <textarea id="ttcd-text" class="ttcd-input ttcd-textarea" rows="7" placeholder="随便写：性格、外貌、说话方式、背景故事……这段只会注入给 AI，不会出现在聊天里"></textarea>
+            </label>
+            <label class="ttcd-field">
+                <span>出场方式</span>
+                <select id="ttcd-entrance" class="ttcd-input ttcd-select">
+                    <option value="natural">自然出场（动作 / 环境带出）</option>
+                    <option value="first">按卡里的开场白</option>
+                    <option value="narration">先旁白，再开口</option>
+                    <option value="custom">自定义出场提示</option>
+                </select>
+            </label>
+            <label class="ttcd-field" id="ttcd-custom-field" hidden>
+                <span>自定义出场提示</span>
+                <textarea id="ttcd-custom" class="ttcd-input" rows="3" placeholder="例：让 {name} 从雨里推门进来，先不说话，只看着{{user}}。"></textarea>
             </label>
             <div class="ttcd-image-field">
                 <div id="ttcd-preview" class="ttcd-preview"><i class="fa-solid fa-image"></i><span>还没有图片</span></div>
@@ -413,7 +509,7 @@ function buildPanel() {
                     <button type="button" class="ttcd-btn ttcd-btn-ghost" data-act="clear-image" id="ttcd-clear-image" hidden><i class="fa-solid fa-trash-can"></i><span>移除</span></button>
                 </div>
             </div>
-            <p class="ttcd-note">带图发送时，图片会作为附件随消息一起交给模型。模型需要支持看图，并在 Chat Completion 里保持「媒体内联」开启（默认开启）。</p>
+            <p class="ttcd-note">上场后，角色卡只注入给 AI，不会作为消息出现在聊天里；AI 的下一条回复就是 ta 的出场。图片只在这个面板里当封面用。</p>
         </div>
         <footer class="ttcd-editor-foot">
             <button type="button" class="ttcd-btn ttcd-btn-danger" data-act="delete" id="ttcd-delete"><i class="fa-solid fa-trash-can"></i><span>删除</span></button>
@@ -437,9 +533,14 @@ function buildPanel() {
         nomatch: root.querySelector('#ttcd-nomatch'),
         search: root.querySelector('#ttcd-search'),
         count: root.querySelector('#ttcd-count'),
+        active: root.querySelector('#ttcd-active'),
+        activeName: root.querySelector('#ttcd-active-name'),
         editor: root.querySelector('#ttcd-editor'),
         name: root.querySelector('#ttcd-name'),
         text: root.querySelector('#ttcd-text'),
+        entrance: root.querySelector('#ttcd-entrance'),
+        customField: root.querySelector('#ttcd-custom-field'),
+        custom: root.querySelector('#ttcd-custom'),
         preview: root.querySelector('#ttcd-preview'),
         clearImage: root.querySelector('#ttcd-clear-image'),
         delete: root.querySelector('#ttcd-delete'),
@@ -482,18 +583,29 @@ function bindPanelEvents() {
             showList();
         } else if (action === 'delete') {
             deleteEditing();
-        } else if (action === 'send') {
+        } else if (action === 'bring-in') {
             const row = actionEl.closest('.ttcd-card');
             const card = row ? findCard(row.dataset.id) : null;
             if (card) {
-                sendCard(card, actionEl.dataset.mode === 'image');
+                bringIn(card);
             }
+        } else if (action === 'reenter') {
+            const card = findCard(activeCardId);
+            if (card) {
+                generateEntrance(card);
+            }
+        } else if (action === 'remove-active') {
+            removeActiveCard();
         }
     });
 
     els.editor.addEventListener('submit', event => {
         event.preventDefault();
         saveEditor();
+    });
+
+    els.entrance.addEventListener('change', () => {
+        els.customField.hidden = els.entrance.value !== ENTRANCE_MODES.CUSTOM;
     });
 
     els.search.addEventListener('input', () => {
@@ -575,12 +687,24 @@ function showList() {
 
 function openEditor(card) {
     editing = card
-        ? { ...card }
-        : { id: '', name: '', text: '', image: null, createdAt: 0, updatedAt: 0 };
+        ? { ...card, entrance: { ...card.entrance } }
+        : {
+            id: '',
+            name: '',
+            text: '',
+            image: null,
+            firstMessage: '',
+            entrance: { mode: ENTRANCE_MODES.NATURAL, custom: '' },
+            createdAt: 0,
+            updatedAt: 0,
+        };
     pendingBlob = null;
     pendingRemoveImage = false;
     els.name.value = editing.name || '';
     els.text.value = editing.text || '';
+    els.entrance.value = editing.entrance?.mode || ENTRANCE_MODES.NATURAL;
+    els.custom.value = editing.entrance?.custom || '';
+    els.customField.hidden = els.entrance.value !== ENTRANCE_MODES.CUSTOM;
     els.delete.hidden = !card;
     els.root.dataset.view = 'editor';
     refreshPreview();
@@ -651,11 +775,13 @@ function renderList() {
     if (els.count) {
         els.count.textContent = cards.length ? String(cards.length) : '';
     }
+    renderActiveBanner();
 }
 
 function renderCardRow(card) {
+    const isActive = card.id === activeCardId;
     const row = document.createElement('article');
-    row.className = 'ttcd-card';
+    row.className = `ttcd-card${isActive ? ' is-active' : ''}`;
     row.dataset.id = card.id;
 
     const cover = document.createElement('div');
@@ -666,20 +792,33 @@ function renderCardRow(card) {
 
     const main = document.createElement('div');
     main.className = 'ttcd-card-main';
-    const name = document.createElement('div');
-    name.className = 'ttcd-card-name';
-    name.textContent = card.name;
+    const nameLine = document.createElement('div');
+    nameLine.className = 'ttcd-card-name';
+    const nameText = document.createElement('span');
+    nameText.textContent = card.name;
+    nameLine.appendChild(nameText);
+    if (isActive) {
+        const badge = document.createElement('span');
+        badge.className = 'ttcd-badge';
+        badge.textContent = '在场';
+        nameLine.appendChild(badge);
+    }
     const desc = document.createElement('div');
     desc.className = 'ttcd-card-desc';
     desc.textContent = previewText(card.text) || '（还没写设定）';
-    main.append(name, desc);
+    main.append(nameLine, desc);
 
     const actions = document.createElement('div');
     actions.className = 'ttcd-card-actions';
-    const send = makeButton('发送', 'fa-paper-plane', 'send', 'text', '把这张卡发到当前聊天');
-    const sendImage = makeButton('带图', 'fa-image', 'send', 'image', '把卡和图片一起发给 AI');
-    sendImage.disabled = !card.image;
-    actions.append(send, sendImage);
+    const button = makeButton(
+        isActive ? '再出场' : '上场',
+        isActive ? 'fa-rotate-right' : 'fa-user-plus',
+        'bring-in',
+        null,
+        isActive ? '让这张卡再出场一次' : '让这个角色上场',
+    );
+    button.classList.add('ttcd-btn-primary');
+    actions.append(button);
 
     row.append(cover, main, actions);
     loadCover(cover, card);
@@ -714,6 +853,19 @@ async function loadCover(cover, card) {
     cover.textContent = '';
     cover.appendChild(img);
     cover.classList.add('has-image');
+}
+
+function renderActiveBanner() {
+    if (!els.active) {
+        return;
+    }
+    const card = activeCardId ? findCard(activeCardId) : null;
+    if (!card) {
+        els.active.hidden = true;
+        return;
+    }
+    els.activeName.textContent = card.name;
+    els.active.hidden = false;
 }
 
 function findCard(id) {
@@ -767,6 +919,11 @@ async function saveEditor() {
         name,
         text,
         image,
+        firstMessage: editing?.firstMessage || '',
+        entrance: {
+            mode: els.entrance.value || ENTRANCE_MODES.NATURAL,
+            custom: els.custom.value.trim(),
+        },
         createdAt: editing?.createdAt || now,
         updatedAt: now,
     };
@@ -786,6 +943,10 @@ async function saveEditor() {
         return;
     }
 
+    if (activeCardId === id) {
+        applyCharacterPrompt(record);
+    }
+
     toast(isNew ? '角色卡已保存' : '已更新');
     showList();
 }
@@ -803,6 +964,11 @@ async function deleteEditing() {
         await deleteImageBlob(card.image);
     }
     cards = cards.filter(item => item.id !== editing.id);
+    if (activeCardId === editing.id) {
+        activeCardId = null;
+        writeActiveId(null);
+        applyCharacterPrompt(null);
+    }
     try {
         await persistCards();
     } catch (error) {
@@ -823,6 +989,49 @@ async function confirmDialog(text) {
         console.warn('[card-deck] popup failed', error);
     }
     return window.confirm(text);
+}
+
+/* ------------------------------------------------------------------ *
+ * Bring the character in
+ * ------------------------------------------------------------------ */
+
+function bringIn(card) {
+    if (!ctx) {
+        toast('酒馆还没就绪，稍后再试');
+        return;
+    }
+    if (!ctx.getCurrentChatId?.()) {
+        toast('先打开一个聊天，再让角色上场');
+        return;
+    }
+    if (!ctx.setExtensionPrompt) {
+        toast('这个版本不支持隐形注入');
+        return;
+    }
+
+    activeCardId = card.id;
+    writeActiveId(card.id);
+    applyCharacterPrompt(card);
+    renderActiveBanner();
+    renderList();
+
+    if (settings.autoGenerate) {
+        closePanel();
+        generateEntrance(card);
+    } else {
+        toast(`「${card.name}」已上场，等你下次发言时出场`);
+        closePanel();
+    }
+}
+
+function removeActiveCard() {
+    activeCardId = null;
+    writeActiveId(null);
+    applyCharacterPrompt(null);
+    clearEntrancePrompt();
+    renderActiveBanner();
+    renderList();
+    toast('已撤下角色卡');
 }
 
 /* ------------------------------------------------------------------ *
@@ -857,6 +1066,8 @@ async function importCardFile(file) {
             name: card.name,
             text: card.text,
             image,
+            firstMessage: card.firstMessage || '',
+            entrance: { mode: ENTRANCE_MODES.NATURAL, custom: '' },
             createdAt: now,
             updatedAt: now,
         });
@@ -866,95 +1077,6 @@ async function importCardFile(file) {
     } catch (error) {
         console.error('[card-deck] import failed', error);
         toast(`导入失败：${shortError(error)}`);
-    }
-}
-
-/* ------------------------------------------------------------------ *
- * Sending
- * ------------------------------------------------------------------ */
-
-async function sendCard(card, withImage) {
-    if (busy) {
-        return;
-    }
-    if (!ctx) {
-        toast('酒馆还没就绪，稍后再试');
-        return;
-    }
-    if (!Array.isArray(ctx.chat) || !ctx.getCurrentChatId?.()) {
-        toast('先打开一个聊天再发角色卡');
-        return;
-    }
-
-    busy = true;
-    els.root.classList.add('is-busy');
-    try {
-        const body = composeMessage(card, { rolePrompt: settings.rolePrompt });
-        let media = null;
-
-        if (withImage) {
-            if (!card.image) {
-                toast('这张卡还没有图片，先发文字版');
-            } else {
-                const url = await ensureImageUrl(card);
-                if (url) {
-                    media = { url, type: 'image', title: card.name, source: 'upload' };
-                }
-            }
-        }
-
-        const message = {
-            name: ctx.name1 || 'You',
-            is_user: true,
-            is_system: false,
-            send_date: Date.now(),
-            mes: body,
-            extra: {},
-        };
-        if (media) {
-            message.extra.media = [media];
-            message.extra.inline_image = true;
-        }
-
-        ctx.chat.push(message);
-        const messageId = ctx.chat.length - 1;
-
-        try {
-            await ctx.saveChat?.();
-        } catch (error) {
-            console.warn('[card-deck] saveChat failed', error);
-        }
-        try {
-            ctx.addOneMessage?.(message);
-        } catch (error) {
-            console.warn('[card-deck] addOneMessage failed', error);
-        }
-        try {
-            await ctx.eventSource?.emit?.(ctx.eventTypes?.MESSAGE_SENT, messageId);
-        } catch (error) {
-            console.warn('[card-deck] MESSAGE_SENT emit failed', error);
-        }
-
-        if (settings.closeAfterSend) {
-            closePanel();
-        }
-
-        if (settings.autoReply) {
-            Promise.resolve()
-                .then(() => ctx.generate('normal'))
-                .catch(error => {
-                    console.error('[card-deck] generate failed', error);
-                    toast(`卡已发出，但生成回复失败：${shortError(error)}`);
-                });
-        } else {
-            toast(media ? '卡和图片已发给 AI' : '卡已发给 AI');
-        }
-    } catch (error) {
-        console.error('[card-deck] send failed', error);
-        toast(`发送失败：${shortError(error)}`);
-    } finally {
-        busy = false;
-        els.root.classList.remove('is-busy');
     }
 }
 
@@ -977,34 +1099,19 @@ function mountSettingsPanel() {
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
-        <label class="checkbox_label"><input type="checkbox" id="ttcd-opt-autoreply"><span>发送后自动生成回复</span></label>
-        <label class="checkbox_label"><input type="checkbox" id="ttcd-opt-role"><span>附一句「请以该角色身份互动」</span></label>
-        <label class="checkbox_label"><input type="checkbox" id="ttcd-opt-close"><span>发送后关掉面板</span></label>
+        <label class="checkbox_label"><input type="checkbox" id="ttcd-opt-autoreply"><span>上场后自动让角色出场（生成下一条回复）</span></label>
         <div class="menu_button menu_button_icon" id="ttcd-open-from-settings">
             <i class="fa-solid fa-id-card"></i><span>打开角色卡面板</span>
         </div>
-        <small class="ttcd-note">图片要真的给模型看：模型需支持看图，且 Chat Completion 里「媒体内联」保持开启（默认开启）。</small>
+        <small class="ttcd-note">角色卡只会注入给 AI，不会变成聊天里的消息。关掉上面的选项后，「上场」只做注入，等你下次发言时角色再出场。</small>
     </div>
 </div>`;
         host.appendChild(block);
 
         const autoReply = block.querySelector('#ttcd-opt-autoreply');
-        const rolePrompt = block.querySelector('#ttcd-opt-role');
-        const closeAfter = block.querySelector('#ttcd-opt-close');
-        autoReply.checked = Boolean(settings.autoReply);
-        rolePrompt.checked = Boolean(settings.rolePrompt);
-        closeAfter.checked = Boolean(settings.closeAfterSend);
-
+        autoReply.checked = Boolean(settings.autoGenerate);
         autoReply.addEventListener('change', () => {
-            settings.autoReply = autoReply.checked;
-            persistSettings().catch(error => console.warn('[card-deck] save settings failed', error));
-        });
-        rolePrompt.addEventListener('change', () => {
-            settings.rolePrompt = rolePrompt.checked;
-            persistSettings().catch(error => console.warn('[card-deck] save settings failed', error));
-        });
-        closeAfter.addEventListener('change', () => {
-            settings.closeAfterSend = closeAfter.checked;
+            settings.autoGenerate = autoReply.checked;
             persistSettings().catch(error => console.warn('[card-deck] save settings failed', error));
         });
 
@@ -1055,6 +1162,23 @@ function mountEntryPoints() {
         });
         menu.appendChild(item);
     });
+}
+
+/* ------------------------------------------------------------------ *
+ * Chat lifecycle
+ * ------------------------------------------------------------------ */
+
+function bindChatEvents() {
+    if (!ctx?.eventSource || !ctx?.eventTypes?.CHAT_CHANGED) {
+        return;
+    }
+    try {
+        ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => {
+            window.setTimeout(syncActiveCard, 250);
+        });
+    } catch (error) {
+        console.warn('[card-deck] binding chat events failed', error);
+    }
 }
 
 /* ------------------------------------------------------------------ *

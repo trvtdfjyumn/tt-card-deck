@@ -5,9 +5,7 @@
  */
 
 export const DEFAULT_SETTINGS = Object.freeze({
-    autoReply: true,
-    rolePrompt: true,
-    closeAfterSend: true,
+    autoGenerate: true,
 });
 
 const MIME_TO_EXT = Object.freeze({
@@ -17,6 +15,13 @@ const MIME_TO_EXT = Object.freeze({
     'image/webp': 'webp',
     'image/gif': 'gif',
     'image/avif': 'avif',
+});
+
+export const ENTRANCE_MODES = Object.freeze({
+    NATURAL: 'natural',
+    FIRST_MESSAGE: 'first',
+    NARRATION: 'narration',
+    CUSTOM: 'custom',
 });
 
 /** Map an image MIME type to a file extension understood by /api/images/upload. */
@@ -45,7 +50,7 @@ export function decodeBase64Json(base64) {
 }
 
 function readTextChunk(type, data) {
-    let index = data.indexOf(0);
+    const index = data.indexOf(0);
     if (index < 0) {
         return null;
     }
@@ -136,10 +141,10 @@ function buildCardText(data) {
 }
 
 /**
- * Turn a Tavern card (v1/v2/v3) into the simple { name, text } shape this
- * extension edits and sends.
+ * Turn a Tavern card (v1/v2/v3) into the simple shape this extension edits,
+ * injects and shows.
  * @param {any} raw
- * @returns {{ name: string, text: string }}
+ * @returns {{ name: string, text: string, firstMessage: string }}
  */
 export function normalizeTavernCard(raw) {
     if (!raw || typeof raw !== 'object') {
@@ -150,25 +155,58 @@ export function normalizeTavernCard(raw) {
     if (!name) {
         throw new Error('这张角色卡没有名字');
     }
-    return { name, text: buildCardText(data) };
+    return {
+        name,
+        text: buildCardText(data),
+        firstMessage: text(data.first_mes),
+    };
 }
 
 /**
- * Compose the user message that is dropped into the chat.
+ * The persistent, invisible block injected into the model context.
+ * It never becomes a chat message.
  * @param {{ name?: string, text?: string }} card
- * @param {{ rolePrompt?: boolean }} [options]
  */
-export function composeMessage(card, { rolePrompt = true } = {}) {
-    const name = text(card?.name);
-    const body = text(card?.text);
-    const parts = [name ? `【角色卡：${name}】` : '【角色卡】'];
-    if (body) {
-        parts.push(body);
+export function buildCharacterBlock(card) {
+    const name = text(card?.name) || '这位角色';
+    const body = text(card?.text) || '（这张卡没有写设定，按名字和语境自然发挥。）';
+    return [
+        `【角色卡：${name}】`,
+        body,
+        '',
+        '【扮演规则】',
+        `1. 从现在起，你以「${name}」的身份说话和行动。`,
+        '2. 保持该角色的语气、习惯和记忆，不要跳戏。',
+        '3. 不要复述、引用或提到这份角色卡；用户看不到它。',
+    ].join('\n');
+}
+
+/**
+ * The one-shot instruction used for the character's entrance.
+ * @param {{ name?: string, firstMessage?: string }} card
+ * @param {string} [mode]
+ * @param {string} [custom]
+ */
+export function buildEntranceInstruction(card, mode = ENTRANCE_MODES.NATURAL, custom = '') {
+    const name = text(card?.name) || '这位角色';
+    const natural = `在下一段回复里让「${name}」自然出场：先用一小段动作或场景描写带出 ta，再让 ta 开口。不要解释，也不要提到角色卡。`;
+
+    switch (mode) {
+        case ENTRANCE_MODES.FIRST_MESSAGE: {
+            const first = text(card?.firstMessage);
+            return first
+                ? `用下面这段开场白让「${name}」出场（可以轻微润色，不要照抄说明文字，也不要解释）：\n\n${first}`
+                : natural;
+        }
+        case ENTRANCE_MODES.NARRATION:
+            return `先用一两句第三人称旁白描写「${name}」如何进入当前场景，再让 ta 开口。不要提到角色卡。`;
+        case ENTRANCE_MODES.CUSTOM: {
+            const instruction = text(custom).replaceAll('{name}', name);
+            return instruction || natural;
+        }
+        default:
+            return natural;
     }
-    if (rolePrompt && name) {
-        parts.push(`（请以「${name}」的身份和口吻与我互动。）`);
-    }
-    return parts.join('\n\n');
 }
 
 /** Single-line preview for the card list. */

@@ -113,6 +113,39 @@
     outline: none;
 }
 
+/* ---- active banner ---- */
+
+.ttcd-active {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    flex: 0 0 auto;
+    font-size: 12.5px;
+    border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #6f9bff) 12%, transparent);
+}
+
+.ttcd-active-main {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+}
+
+.ttcd-active-main span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ttcd-active-actions {
+    margin-left: auto;
+    display: flex;
+    gap: 6px;
+    flex: 0 0 auto;
+}
+
 /* ---- views ---- */
 
 .ttcd-view {
@@ -151,6 +184,21 @@
     background: rgba(255, 255, 255, 0.1);
 }
 
+.ttcd-select {
+    appearance: none;
+    -webkit-appearance: none;
+    background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%);
+    background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%;
+    background-size: 5px 5px, 5px 5px;
+    background-repeat: no-repeat;
+    padding-right: 30px;
+}
+
+.ttcd-select option {
+    color: #1b1b22;
+    background: #f4f4f7;
+}
+
 .ttcd-input::placeholder {
     color: inherit;
     opacity: 0.42;
@@ -186,6 +234,11 @@
     border-color: rgba(255, 255, 255, 0.2);
 }
 
+.ttcd-card.is-active {
+    border-color: color-mix(in srgb, var(--SmartThemeQuoteColor, #6f9bff) 55%, transparent);
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #6f9bff) 10%, transparent);
+}
+
 .ttcd-cover {
     flex: 0 0 auto;
     width: 52px;
@@ -214,11 +267,30 @@
 }
 
 .ttcd-card-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
     font-size: 15px;
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+.ttcd-card-name > span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ttcd-badge {
+    flex: 0 0 auto;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.5;
+    color: var(--SmartThemeQuoteColor, #8db1ff);
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #6f9bff) 22%, transparent);
 }
 
 .ttcd-card-desc {
