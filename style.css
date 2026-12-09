@@ -241,6 +241,7 @@
 }
 
 .ttcd-cover {
+    position: relative;
     flex: 0 0 auto;
     width: 52px;
     height: 52px;
@@ -260,6 +261,18 @@
     height: 100%;
     object-fit: cover;
     display: block;
+}
+
+.ttcd-cover-count {
+    position: absolute;
+    right: 3px;
+    bottom: 3px;
+    padding: 0 5px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.65);
+    color: #fff;
+    font-size: 10px;
+    line-height: 1.6;
 }
 
 .ttcd-card-main {
@@ -440,8 +453,68 @@
 
 .ttcd-image-field {
     display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.ttcd-gallery {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
+    gap: 8px;
+}
+
+.ttcd-tile {
+    position: relative;
+    aspect-ratio: 1;
+    padding: 0;
+    border: 2px solid transparent;
+    border-radius: 10px;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.07);
+    color: inherit;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.ttcd-tile img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.ttcd-tile.is-current {
+    border-color: var(--SmartThemeQuoteColor, #6f9bff);
+}
+
+.ttcd-tile-remove {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 20px;
+    height: 20px;
+    display: flex;
     align-items: center;
-    gap: 12px;
+    justify-content: center;
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.62);
+    color: #fff;
+    font-size: 10px;
+    line-height: 1;
+}
+
+.ttcd-tile-add {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px dashed var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.28));
+    font-size: 17px;
+    opacity: 0.7;
+}
+
+.ttcd-gallery-count {
+    font-size: 12px;
+    opacity: 0.6;
 }
 
 .ttcd-preview {
@@ -635,8 +708,12 @@
         padding: 0;
     }
 
-    .ttcd-preview {
-        width: 76px;
-        height: 76px;
+    .ttcd-gallery {
+        grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
+        gap: 6px;
+    }
+
+    .ttcd-tile-add {
+        font-size: 15px;
     }
 }

@@ -2,9 +2,9 @@
  * Card Deck — 角色卡小库
  *
  * A small local character-card shelf for TauriTavern (and SillyTavern):
- * write a card, attach a cover image, then bring the character into the
- * current scene. The card is injected into the model context invisibly,
- * and the AI's next reply is the character's entrance.
+ * write a card with a small gallery of images, then bring the character
+ * into the current scene. The card is injected into the model context
+ * invisibly, and the AI narrates the story and the character's entrance.
  */
 
 import {
@@ -37,16 +37,14 @@ let cards = [];
 let settings = { ...DEFAULT_SETTINGS };
 let activeCardId = null;
 let editing = null;
-let pendingBlob = null;
-let pendingRemoveImage = false;
 let searchQuery = '';
 let generating = false;
 let els = {};
 let toastTimer = null;
-let previewObjectUrl = null;
-let previewSeq = 0;
+let imageSalt = 0;
 
 const imageUrlCache = new Map();
+const pendingUrls = new Map();
 
 /* ------------------------------------------------------------------ *
  * Boot
@@ -182,11 +180,33 @@ function isCardRecord(value) {
 function normalizeRecord(value) {
     const now = Date.now();
     const entrance = value.entrance && typeof value.entrance === 'object' ? value.entrance : {};
+
+    let rawImages = [];
+    if (Array.isArray(value.images)) {
+        rawImages = value.images;
+    } else if (value.image && typeof value.image === 'object') {
+        rawImages = [value.image];
+    }
+    const images = rawImages
+        .filter(image => image && typeof image === 'object'
+            && (typeof image.key === 'string' || typeof image.dataUrl === 'string'))
+        .map(image => ({
+            key: typeof image.key === 'string' ? image.key : null,
+            dataUrl: typeof image.dataUrl === 'string' ? image.dataUrl : null,
+            mime: typeof image.mime === 'string' ? image.mime : 'image/png',
+        }));
+
+    let activeImage = Number(value.activeImage);
+    if (!Number.isFinite(activeImage) || activeImage < 0 || activeImage >= images.length) {
+        activeImage = 0;
+    }
+
     return {
         id: value.id,
         name: value.name,
         text: typeof value.text === 'string' ? value.text : '',
-        image: value.image && typeof value.image === 'object' ? value.image : null,
+        images,
+        activeImage,
         firstMessage: typeof value.firstMessage === 'string' ? value.firstMessage : '',
         entrance: {
             mode: Object.values(ENTRANCE_MODES).includes(entrance.mode) ? entrance.mode : ENTRANCE_MODES.NATURAL,
@@ -238,7 +258,7 @@ function writeActiveId(id) {
 
 function syncActiveCard() {
     const id = readActiveId();
-    let card = id ? findCard(id) : null;
+    const card = id ? findCard(id) : null;
     if (id && !card) {
         writeActiveId(null);
     }
@@ -278,7 +298,12 @@ function clearEntrancePrompt() {
     }
 }
 
-function generateEntrance(card) {
+function readPlayerInput() {
+    const textarea = document.getElementById('send_textarea');
+    return String(textarea?.value || '').trim();
+}
+
+function generateEntrance(card, playerInput = '') {
     if (generating) {
         toast('正在生成，稍等一下');
         return;
@@ -288,8 +313,18 @@ function generateEntrance(card) {
         return;
     }
 
+    const mode = card.entrance?.mode;
+    let direction = playerInput;
+    if (mode === ENTRANCE_MODES.INPUT && !direction) {
+        direction = readPlayerInput();
+    }
+    if (mode === ENTRANCE_MODES.INPUT && !direction) {
+        toast('输入框空着：先写一句想让 ta 怎么出场');
+        return;
+    }
+
     generating = true;
-    const instruction = buildEntranceInstruction(card, card.entrance?.mode, card.entrance?.custom);
+    const instruction = buildEntranceInstruction(card, mode, card.entrance?.custom, direction);
     try {
         ctx.setExtensionPrompt?.(
             KEY_ENTRANCE,
@@ -316,11 +351,18 @@ function generateEntrance(card) {
 }
 
 /* ------------------------------------------------------------------ *
- * Images (cover only)
+ * Images
  * ------------------------------------------------------------------ */
 
-async function getCardBlob(card) {
-    const image = card?.image;
+function activeImageOf(card) {
+    if (!card?.images?.length) {
+        return null;
+    }
+    const index = Math.min(Math.max(0, Number(card.activeImage) || 0), card.images.length - 1);
+    return card.images[index];
+}
+
+async function getImageBlob(image) {
     if (!image) {
         return null;
     }
@@ -342,31 +384,58 @@ async function getCardBlob(card) {
     return null;
 }
 
-async function imageUrl(card) {
-    const image = card?.image;
+function objectUrlForBlob(blob) {
+    if (!pendingUrls.has(blob)) {
+        pendingUrls.set(blob, URL.createObjectURL(blob));
+    }
+    return pendingUrls.get(blob);
+}
+
+function clearPendingUrls() {
+    for (const url of pendingUrls.values()) {
+        URL.revokeObjectURL(url);
+    }
+    pendingUrls.clear();
+}
+
+async function imageUrlFor(image) {
     if (!image) {
         return '';
+    }
+    if (image.blob) {
+        return objectUrlForBlob(image.blob);
     }
     if (image.dataUrl) {
         return image.dataUrl;
     }
-    const cacheKey = `${card.id}:${card.updatedAt}`;
-    if (imageUrlCache.has(cacheKey)) {
-        return imageUrlCache.get(cacheKey);
+    if (!image.key) {
+        return '';
     }
-    const blob = await getCardBlob(card);
+    if (imageUrlCache.has(image.key)) {
+        return imageUrlCache.get(image.key);
+    }
+    const blob = await getImageBlob(image);
     if (!blob) {
         return '';
     }
     const url = URL.createObjectURL(blob);
-    imageUrlCache.set(cacheKey, url);
+    imageUrlCache.set(image.key, url);
     return url;
+}
+
+function imageUrl(card) {
+    return imageUrlFor(activeImageOf(card));
+}
+
+function nextImageKey(id) {
+    imageSalt += 1;
+    return `img_${id}_${Date.now().toString(36)}${imageSalt.toString(36)}`;
 }
 
 async function saveImageBlob(id, blob) {
     const mime = blob.type || 'image/png';
     if (store) {
-        const key = `img_${id}.${extFromMime(mime)}`;
+        const key = `${nextImageKey(id)}.${extFromMime(mime)}`;
         await store.setBlob({ namespace: NS, key, data: blob });
         return { key, mime };
     }
@@ -379,6 +448,7 @@ async function deleteImageBlob(image) {
     }
     try {
         await store.deleteBlob({ namespace: NS, key: image.key });
+        imageUrlCache.delete(image.key);
     } catch (error) {
         console.warn('[card-deck] blob delete failed', error);
     }
@@ -493,23 +563,28 @@ function buildPanel() {
                 <span>出场方式</span>
                 <select id="ttcd-entrance" class="ttcd-input ttcd-select">
                     <option value="natural">自然出场（动作 / 环境带出）</option>
+                    <option value="input">按玩家输入框</option>
                     <option value="first">按卡里的开场白</option>
                     <option value="narration">先旁白，再开口</option>
                     <option value="custom">自定义出场提示</option>
                 </select>
             </label>
+            <label class="ttcd-field" id="ttcd-input-field" hidden>
+                <span>按玩家输入框</span>
+                <small class="ttcd-note">上场时会读输入框里你现在写的那句，作为出场依据；那句话不会自动发出去。</small>
+            </label>
             <label class="ttcd-field" id="ttcd-custom-field" hidden>
                 <span>自定义出场提示</span>
-                <textarea id="ttcd-custom" class="ttcd-input" rows="3" placeholder="例：让 {name} 从雨里推门进来，先不说话，只看着{{user}}。"></textarea>
+                <textarea id="ttcd-custom" class="ttcd-input" rows="3" placeholder="例：让 {name} 从雨里推门进来，先不说话，只看着用户。"></textarea>
             </label>
             <div class="ttcd-image-field">
-                <div id="ttcd-preview" class="ttcd-preview"><i class="fa-solid fa-image"></i><span>还没有图片</span></div>
+                <div class="ttcd-gallery" id="ttcd-gallery"></div>
                 <div class="ttcd-image-actions">
-                    <button type="button" class="ttcd-btn" data-act="pick-image"><i class="fa-solid fa-upload"></i><span>选图</span></button>
-                    <button type="button" class="ttcd-btn ttcd-btn-ghost" data-act="clear-image" id="ttcd-clear-image" hidden><i class="fa-solid fa-trash-can"></i><span>移除</span></button>
+                    <button type="button" class="ttcd-btn" data-act="pick-images"><i class="fa-solid fa-images"></i><span>加图片</span></button>
+                    <span class="ttcd-gallery-count" id="ttcd-gallery-count"></span>
                 </div>
             </div>
-            <p class="ttcd-note">上场后，角色卡只注入给 AI，不会作为消息出现在聊天里；AI 的下一条回复就是 ta 的出场。图片只在这个面板里当封面用。</p>
+            <p class="ttcd-note">可以放多张图，点缩略图切换当前图；列表里也能直接「换图」。上场后角色卡只注入给 AI，不会作为消息出现在聊天里；图片只在本地面板用，不发给模型。</p>
         </div>
         <footer class="ttcd-editor-foot">
             <button type="button" class="ttcd-btn ttcd-btn-danger" data-act="delete" id="ttcd-delete"><i class="fa-solid fa-trash-can"></i><span>删除</span></button>
@@ -520,7 +595,7 @@ function buildPanel() {
     </form>
 
     <div class="ttcd-toast" id="ttcd-toast" role="status" hidden></div>
-    <input type="file" id="ttcd-file-image" accept="image/*" hidden>
+    <input type="file" id="ttcd-file-images" accept="image/*" multiple hidden>
     <input type="file" id="ttcd-file-import" accept=".png,.json,image/png,application/json" hidden>
 </section>`;
 
@@ -539,13 +614,14 @@ function buildPanel() {
         name: root.querySelector('#ttcd-name'),
         text: root.querySelector('#ttcd-text'),
         entrance: root.querySelector('#ttcd-entrance'),
+        inputField: root.querySelector('#ttcd-input-field'),
         customField: root.querySelector('#ttcd-custom-field'),
         custom: root.querySelector('#ttcd-custom'),
-        preview: root.querySelector('#ttcd-preview'),
-        clearImage: root.querySelector('#ttcd-clear-image'),
+        gallery: root.querySelector('#ttcd-gallery'),
+        galleryCount: root.querySelector('#ttcd-gallery-count'),
         delete: root.querySelector('#ttcd-delete'),
         toast: root.querySelector('#ttcd-toast'),
-        fileImage: root.querySelector('#ttcd-file-image'),
+        fileImages: root.querySelector('#ttcd-file-images'),
         fileImport: root.querySelector('#ttcd-file-import'),
     };
 
@@ -573,12 +649,12 @@ function bindPanelEvents() {
             openEditor(null);
         } else if (action === 'import') {
             els.fileImport.click();
-        } else if (action === 'pick-image') {
-            els.fileImage.click();
-        } else if (action === 'clear-image') {
-            pendingBlob = null;
-            pendingRemoveImage = true;
-            refreshPreview();
+        } else if (action === 'pick-images') {
+            els.fileImages.click();
+        } else if (action === 'set-image') {
+            setEditorImage(Number(actionEl.dataset.index));
+        } else if (action === 'remove-image') {
+            removeEditorImage(Number(actionEl.dataset.index));
         } else if (action === 'cancel') {
             showList();
         } else if (action === 'delete') {
@@ -588,6 +664,12 @@ function bindPanelEvents() {
             const card = row ? findCard(row.dataset.id) : null;
             if (card) {
                 bringIn(card);
+            }
+        } else if (action === 'cycle-image') {
+            const row = actionEl.closest('.ttcd-card');
+            const card = row ? findCard(row.dataset.id) : null;
+            if (card) {
+                cycleCardImage(card);
             }
         } else if (action === 'reenter') {
             const card = findCard(activeCardId);
@@ -605,7 +687,7 @@ function bindPanelEvents() {
     });
 
     els.entrance.addEventListener('change', () => {
-        els.customField.hidden = els.entrance.value !== ENTRANCE_MODES.CUSTOM;
+        syncEntranceFields();
     });
 
     els.search.addEventListener('input', () => {
@@ -613,19 +695,24 @@ function bindPanelEvents() {
         renderList();
     });
 
-    els.fileImage.addEventListener('change', async () => {
-        const file = els.fileImage.files?.[0];
-        els.fileImage.value = '';
-        if (!file) {
+    els.fileImages.addEventListener('change', async () => {
+        const files = Array.from(els.fileImages.files || []);
+        els.fileImages.value = '';
+        if (!files.length || !editing) {
             return;
         }
-        try {
-            pendingBlob = await normalizeImage(file);
-            pendingRemoveImage = false;
-            refreshPreview();
-        } catch (error) {
-            toast(`图片读取失败：${shortError(error)}`);
+        for (const file of files) {
+            try {
+                const blob = await normalizeImage(file);
+                editing.images.push({ blob, mime: blob.type || 'image/png', key: null, dataUrl: null });
+            } catch (error) {
+                toast(`图片读取失败：${shortError(error)}`);
+            }
         }
+        if (editing.activeImage >= editing.images.length) {
+            editing.activeImage = Math.max(0, editing.images.length - 1);
+        }
+        renderGallery();
     });
 
     els.fileImport.addEventListener('change', async () => {
@@ -645,6 +732,12 @@ function bindPanelEvents() {
             }
         }
     });
+}
+
+function syncEntranceFields() {
+    const mode = els.entrance.value;
+    els.customField.hidden = mode !== ENTRANCE_MODES.CUSTOM;
+    els.inputField.hidden = mode !== ENTRANCE_MODES.INPUT;
 }
 
 function openPanel() {
@@ -677,78 +770,110 @@ function closePanel() {
 
 function showList() {
     editing = null;
-    pendingBlob = null;
-    pendingRemoveImage = false;
-    if (previewObjectUrl) {
-        URL.revokeObjectURL(previewObjectUrl);
-        previewObjectUrl = null;
-    }
+    clearPendingUrls();
     els.root.dataset.view = 'list';
     renderList();
 }
 
 function openEditor(card) {
-    editing = card
-        ? { ...card, entrance: { ...card.entrance } }
-        : {
+    if (card) {
+        editing = {
+            ...card,
+            images: card.images.map(image => ({ ...image })),
+            originalImages: card.images.map(image => ({ ...image })),
+            entrance: { ...card.entrance },
+        };
+    } else {
+        editing = {
             id: '',
             name: '',
             text: '',
-            image: null,
+            images: [],
+            originalImages: [],
+            activeImage: 0,
             firstMessage: '',
             entrance: { mode: ENTRANCE_MODES.NATURAL, custom: '' },
             createdAt: 0,
             updatedAt: 0,
         };
-    pendingBlob = null;
-    pendingRemoveImage = false;
+    }
+
+    clearPendingUrls();
     els.name.value = editing.name || '';
     els.text.value = editing.text || '';
     els.entrance.value = editing.entrance?.mode || ENTRANCE_MODES.NATURAL;
     els.custom.value = editing.entrance?.custom || '';
-    els.customField.hidden = els.entrance.value !== ENTRANCE_MODES.CUSTOM;
+    syncEntranceFields();
     els.delete.hidden = !card;
     els.root.dataset.view = 'editor';
-    refreshPreview();
+    renderGallery();
     els.editor.scrollTop = 0;
 }
 
-async function refreshPreview() {
-    const seq = ++previewSeq;
-    if (previewObjectUrl) {
-        URL.revokeObjectURL(previewObjectUrl);
-        previewObjectUrl = null;
-    }
-
-    let url = '';
-    if (pendingBlob) {
-        previewObjectUrl = URL.createObjectURL(pendingBlob);
-        url = previewObjectUrl;
-    } else if (editing?.image) {
-        url = await imageUrl(editing);
-    }
-
-    if (seq !== previewSeq) {
+function setEditorImage(index) {
+    if (!editing || !Number.isInteger(index) || index < 0 || index >= editing.images.length) {
         return;
     }
+    editing.activeImage = index;
+    renderGallery();
+}
 
-    els.preview.textContent = '';
-    if (url) {
-        const img = new Image();
-        img.src = url;
-        img.alt = '角色图片预览';
-        els.preview.appendChild(img);
-        els.preview.classList.add('has-image');
-        els.clearImage.hidden = false;
-    } else {
-        const icon = document.createElement('i');
-        icon.className = 'fa-solid fa-image';
-        const label = document.createElement('span');
-        label.textContent = '还没有图片';
-        els.preview.append(icon, label);
-        els.preview.classList.remove('has-image');
-        els.clearImage.hidden = true;
+function removeEditorImage(index) {
+    if (!editing || !Number.isInteger(index) || index < 0 || index >= editing.images.length) {
+        return;
     }
+    editing.images.splice(index, 1);
+    if (editing.activeImage >= editing.images.length) {
+        editing.activeImage = Math.max(0, editing.images.length - 1);
+    }
+    renderGallery();
+}
+
+function renderGallery() {
+    if (!els.gallery || !editing) {
+        return;
+    }
+    els.gallery.textContent = '';
+
+    editing.images.forEach((image, index) => {
+        const tile = document.createElement('button');
+        tile.type = 'button';
+        tile.className = `ttcd-tile${index === editing.activeImage ? ' is-current' : ''}`;
+        tile.dataset.act = 'set-image';
+        tile.dataset.index = String(index);
+        tile.title = index === editing.activeImage ? '当前图片' : '设为当前图片';
+
+        const img = new Image();
+        img.alt = '';
+        tile.appendChild(img);
+        imageUrlFor(image).then(url => {
+            if (url && img.isConnected) {
+                img.src = url;
+            }
+        });
+
+        const remove = document.createElement('span');
+        remove.className = 'ttcd-tile-remove';
+        remove.dataset.act = 'remove-image';
+        remove.dataset.index = String(index);
+        remove.title = '移除这张图';
+        remove.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+        tile.appendChild(remove);
+
+        els.gallery.appendChild(tile);
+    });
+
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'ttcd-tile ttcd-tile-add';
+    add.dataset.act = 'pick-images';
+    add.title = '添加图片';
+    add.innerHTML = '<i class="fa-solid fa-plus"></i>';
+    els.gallery.appendChild(add);
+
+    els.galleryCount.textContent = editing.images.length
+        ? `${editing.images.length} 张`
+        : '还没有图片';
 }
 
 /* ------------------------------------------------------------------ *
@@ -791,6 +916,12 @@ function renderCardRow(card) {
     const fallback = document.createElement('i');
     fallback.className = 'fa-solid fa-user';
     cover.appendChild(fallback);
+    if (card.images.length > 1) {
+        const count = document.createElement('span');
+        count.className = 'ttcd-cover-count';
+        count.textContent = `${Math.min(card.activeImage + 1, card.images.length)}/${card.images.length}`;
+        cover.appendChild(count);
+    }
 
     const main = document.createElement('div');
     main.className = 'ttcd-card-main';
@@ -812,29 +943,28 @@ function renderCardRow(card) {
 
     const actions = document.createElement('div');
     actions.className = 'ttcd-card-actions';
-    const button = makeButton(
+    const bring = makeButton(
         isActive ? '再出场' : '上场',
         isActive ? 'fa-rotate-right' : 'fa-user-plus',
         'bring-in',
-        null,
         isActive ? '让这张卡再出场一次' : '让这个角色上场',
     );
-    button.classList.add('ttcd-btn-primary');
-    actions.append(button);
+    bring.classList.add('ttcd-btn-primary');
+    actions.appendChild(bring);
+    if (card.images.length > 1) {
+        actions.appendChild(makeButton('换图', 'fa-images', 'cycle-image', '换下一张图'));
+    }
 
     row.append(cover, main, actions);
     loadCover(cover, card);
     return row;
 }
 
-function makeButton(label, icon, action, mode, title) {
+function makeButton(label, icon, action, title) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'ttcd-btn ttcd-btn-small';
     button.dataset.act = action;
-    if (mode) {
-        button.dataset.mode = mode;
-    }
     button.title = title || label;
     const iconEl = document.createElement('i');
     iconEl.className = `fa-solid ${icon}`;
@@ -852,8 +982,12 @@ async function loadCover(cover, card) {
     const img = new Image();
     img.alt = '';
     img.src = url;
+    const count = cover.querySelector('.ttcd-cover-count');
     cover.textContent = '';
     cover.appendChild(img);
+    if (count) {
+        cover.appendChild(count);
+    }
     cover.classList.add('has-image');
 }
 
@@ -896,31 +1030,44 @@ async function saveEditor() {
 
     const isNew = !editing?.id;
     const id = editing?.id || makeId();
-    let image = editing?.image || null;
+    const createdKeys = [];
+    const finalImages = [];
 
     try {
-        if (pendingBlob) {
-            const previous = editing?.image;
-            image = await saveImageBlob(id, pendingBlob);
-            if (previous?.key && previous.key !== image.key) {
-                await deleteImageBlob(previous);
+        for (const image of editing.images) {
+            if (image.blob) {
+                const saved = await saveImageBlob(id, image.blob);
+                createdKeys.push(saved.key);
+                finalImages.push(saved);
+            } else {
+                finalImages.push({
+                    key: image.key || null,
+                    dataUrl: image.dataUrl || null,
+                    mime: image.mime || 'image/png',
+                });
             }
-        } else if (pendingRemoveImage && image) {
-            await deleteImageBlob(image);
-            image = null;
         }
     } catch (error) {
         console.error('[card-deck] image save failed', error);
+        for (const key of createdKeys) {
+            await deleteImageBlob({ key });
+        }
         toast(`图片保存失败：${shortError(error)}`);
         return;
     }
+
+    let activeImage = Number(editing.activeImage) || 0;
+    activeImage = finalImages.length
+        ? Math.min(Math.max(0, activeImage), finalImages.length - 1)
+        : 0;
 
     const now = Date.now();
     const record = {
         id,
         name,
         text,
-        image,
+        images: finalImages,
+        activeImage,
         firstMessage: editing?.firstMessage || '',
         entrance: {
             mode: els.entrance.value || ENTRANCE_MODES.NATURAL,
@@ -941,14 +1088,24 @@ async function saveEditor() {
         await persistCards();
     } catch (error) {
         console.error('[card-deck] persist failed', error);
+        for (const key of createdKeys) {
+            await deleteImageBlob({ key });
+        }
         toast(`保存失败：${shortError(error)}`);
         return;
+    }
+
+    for (const old of editing.originalImages || []) {
+        if (old.key && !finalImages.some(image => image.key === old.key)) {
+            await deleteImageBlob(old);
+        }
     }
 
     if (activeCardId === id) {
         applyCharacterPrompt(record);
     }
 
+    clearPendingUrls();
     toast(isNew ? '角色卡已保存' : '已更新');
     showList();
 }
@@ -962,8 +1119,10 @@ async function deleteEditing() {
         return;
     }
     const card = findCard(editing.id);
-    if (card?.image) {
-        await deleteImageBlob(card.image);
+    if (card) {
+        for (const image of card.images) {
+            await deleteImageBlob(image);
+        }
     }
     cards = cards.filter(item => item.id !== editing.id);
     if (activeCardId === editing.id) {
@@ -1011,6 +1170,12 @@ function bringIn(card) {
         return;
     }
 
+    const mode = card.entrance?.mode;
+    if (mode === ENTRANCE_MODES.INPUT && !readPlayerInput()) {
+        toast('先输入框里写一句，想让 ta 怎么出场');
+        return;
+    }
+
     activeCardId = card.id;
     writeActiveId(card.id);
     applyCharacterPrompt(card);
@@ -1019,11 +1184,34 @@ function bringIn(card) {
 
     if (settings.autoGenerate) {
         closePanel();
-        generateEntrance(card);
+        generateEntrance(card, mode === ENTRANCE_MODES.INPUT ? readPlayerInput() : '');
+        return;
+    }
+
+    if (mode === ENTRANCE_MODES.INPUT) {
+        const instruction = buildEntranceInstruction(
+            card,
+            mode,
+            card.entrance?.custom,
+            readPlayerInput(),
+        );
+        try {
+            ctx.setExtensionPrompt(
+                KEY_ENTRANCE,
+                instruction,
+                POSITION_IN_CHAT,
+                ENTRANCE_DEPTH,
+                false,
+                ROLE_SYSTEM,
+            );
+        } catch (error) {
+            console.warn('[card-deck] injecting entrance prompt failed', error);
+        }
+        toast(`「${card.name}」已上场，下次回复会按输入框内容出场`);
     } else {
         toast(`「${card.name}」已上场，等你下次发言时出场`);
-        closePanel();
     }
+    closePanel();
 }
 
 function removeActiveCard() {
@@ -1034,6 +1222,22 @@ function removeActiveCard() {
     renderActiveBanner();
     renderList();
     toast('已撤下角色卡');
+}
+
+async function cycleCardImage(card) {
+    if (!card.images || card.images.length < 2) {
+        return;
+    }
+    card.activeImage = (card.activeImage + 1) % card.images.length;
+    card.updatedAt = Date.now();
+    try {
+        await persistCards();
+    } catch (error) {
+        toast(`换图失败：${shortError(error)}`);
+        return;
+    }
+    renderList();
+    toast(`已换成第 ${card.activeImage + 1}/${card.images.length} 张`);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1067,7 +1271,8 @@ async function importCardFile(file) {
             id,
             name: card.name,
             text: card.text,
-            image,
+            images: image ? [image] : [],
+            activeImage: 0,
             firstMessage: card.firstMessage || '',
             entrance: { mode: ENTRANCE_MODES.NATURAL, custom: '' },
             createdAt: now,
@@ -1105,7 +1310,7 @@ function mountSettingsPanel() {
         <div class="menu_button menu_button_icon" id="ttcd-open-from-settings">
             <i class="fa-solid fa-id-card"></i><span>打开角色卡面板</span>
         </div>
-        <small class="ttcd-note">角色卡只会注入给 AI，不会变成聊天里的消息。关掉上面的选项后，「上场」只做注入，等你下次发言时角色再出场。</small>
+        <small class="ttcd-note">角色卡只会注入给 AI，不会变成聊天里的消息。AI 是剧情叙述者，不会代入角色演。关掉上面的选项后，「上场」只做注入，等你下次发言时角色再出场。</small>
     </div>
 </div>`;
         host.appendChild(block);
@@ -1183,13 +1388,20 @@ function mountEntryPoints() {
  * ------------------------------------------------------------------ */
 
 function bindChatEvents() {
-    if (!ctx?.eventSource || !ctx?.eventTypes?.CHAT_CHANGED) {
+    if (!ctx?.eventSource) {
         return;
     }
     try {
-        ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => {
-            window.setTimeout(syncActiveCard, 250);
-        });
+        if (ctx.eventTypes?.CHAT_CHANGED) {
+            ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => {
+                window.setTimeout(syncActiveCard, 250);
+            });
+        }
+        if (ctx.eventTypes?.MESSAGE_RECEIVED) {
+            ctx.eventSource.on(ctx.eventTypes.MESSAGE_RECEIVED, () => {
+                clearEntrancePrompt();
+            });
+        }
     } catch (error) {
         console.warn('[card-deck] binding chat events failed', error);
     }

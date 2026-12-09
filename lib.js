@@ -22,6 +22,7 @@ export const ENTRANCE_MODES = Object.freeze({
     FIRST_MESSAGE: 'first',
     NARRATION: 'narration',
     CUSTOM: 'custom',
+    INPUT: 'input',
 });
 
 /** Map an image MIME type to a file extension understood by /api/images/upload. */
@@ -188,7 +189,7 @@ export function buildCharacterBlock(card) {
  * @param {string} [mode]
  * @param {string} [custom]
  */
-export function buildEntranceInstruction(card, mode = ENTRANCE_MODES.NATURAL, custom = '') {
+export function buildEntranceInstruction(card, mode = ENTRANCE_MODES.NATURAL, custom = '', playerInput = '') {
     const name = text(card?.name) || '这位角色';
     const natural = `在下一段剧情里让「${name}」自然出场：先用一小段动作或环境描写带出 ta，再描写 ta 的言行。不要解释，也不要提到角色设定。`;
 
@@ -204,6 +205,12 @@ export function buildEntranceInstruction(card, mode = ENTRANCE_MODES.NATURAL, cu
         case ENTRANCE_MODES.CUSTOM: {
             const instruction = text(custom).replaceAll('{name}', name);
             return instruction || natural;
+        }
+        case ENTRANCE_MODES.INPUT: {
+            const direction = text(playerInput);
+            return direction
+                ? `按照玩家刚刚写下的出场要求，让「${name}」出场：\n\n${direction}\n\n用第三人称叙述带出 ta，不要复述或解释这段要求。`
+                : natural;
         }
         default:
             return natural;
