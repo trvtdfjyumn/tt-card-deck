@@ -755,3 +755,57 @@
         font-size: 15px;
     }
 }
+
+/* multi-select */
+.ttcd-icon-btn.is-active {
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #6f9bff) 26%, transparent);
+    border-color: color-mix(in srgb, var(--SmartThemeQuoteColor, #6f9bff) 55%, transparent);
+}
+
+.ttcd-card.is-picked {
+    border-color: var(--SmartThemeQuoteColor, #6f9bff);
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #6f9bff) 12%, transparent);
+}
+
+.ttcd-pick {
+    flex: 0 0 auto;
+    width: 20px;
+    height: 20px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1.5px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.4));
+    border-radius: 50%;
+    font-size: 10px;
+    color: #0d1220;
+}
+
+.ttcd-pick.is-picked {
+    border-color: transparent;
+    background: var(--SmartThemeQuoteColor, #6f9bff);
+}
+
+.ttcd-select-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 14px calc(10px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+    background: rgba(255, 255, 255, 0.04);
+    flex: 0 0 auto;
+}
+
+.ttcd-select-bar[hidden] {
+    display: none !important;
+}
+
+.ttcd-select-bar > span {
+    margin-right: auto;
+    font-size: 12.5px;
+    opacity: 0.85;
+}
+
+.ttcd-select-bar .ttcd-btn {
+    padding: 7px 9px;
+}

@@ -10,7 +10,8 @@
 import {
     DEFAULT_SETTINGS,
     ENTRANCE_MODES,
-    buildCharacterBlock,
+    buildCastBlock,
+    buildCastEntranceInstruction,
     buildEntranceInstruction,
     extFromMime,
     extractPngCard,
@@ -35,7 +36,9 @@ let ctx = null;
 let store = null;
 let cards = [];
 let settings = { ...DEFAULT_SETTINGS };
-let activeCardId = null;
+let activeCardIds = [];
+let selecting = false;
+const selectedIds = new Set();
 let editing = null;
 let searchQuery = '';
 let generating = false;
@@ -78,7 +81,7 @@ async function boot() {
     mountSettingsPanel();
     bindChatEvents();
 
-    window.setTimeout(syncActiveCard, 400);
+    window.setTimeout(syncActiveCast, 400);
 }
 
 function waitFor(getter, timeout = 15000, step = 100) {
@@ -231,15 +234,20 @@ async function persistSettings() {
  * Chat metadata — which card is in the scene for this chat
  * ------------------------------------------------------------------ */
 
-function readActiveId() {
+function readActiveIds() {
     try {
-        return ctx?.chatMetadata?.extensions?.[NS]?.activeCardId || null;
+        const extension = ctx?.chatMetadata?.extensions?.[NS];
+        let ids = extension?.activeCardIds;
+        if (!Array.isArray(ids)) {
+            ids = extension?.activeCardId ? [extension.activeCardId] : [];
+        }
+        return [...new Set(ids.filter(id => typeof id === 'string' && id))];
     } catch {
-        return null;
+        return [];
     }
 }
 
-function writeActiveId(id) {
+function writeActiveIds(ids) {
     const metadata = ctx?.chatMetadata;
     if (!metadata) {
         return;
@@ -250,7 +258,11 @@ function writeActiveId(id) {
     const current = metadata.extensions[NS] && typeof metadata.extensions[NS] === 'object'
         ? metadata.extensions[NS]
         : {};
-    metadata.extensions[NS] = { ...current, activeCardId: id || null };
+    metadata.extensions[NS] = {
+        ...current,
+        activeCardId: null,
+        activeCardIds: [...new Set(ids)].filter(Boolean),
+    };
     try {
         (ctx.saveMetadataDebounced || ctx.saveMetadata)?.();
     } catch (error) {
@@ -258,16 +270,22 @@ function writeActiveId(id) {
     }
 }
 
-function readArmedImage() {
+function readArmedImages() {
     try {
-        const armed = ctx?.chatMetadata?.extensions?.[NS]?.armedImage;
-        return armed && typeof armed === 'object' && typeof armed.cardId === 'string' ? armed : null;
+        const extension = ctx?.chatMetadata?.extensions?.[NS];
+        let list = extension?.armedImages;
+        if (!Array.isArray(list)) {
+            list = extension?.armedImage && typeof extension.armedImage === 'object'
+                ? [extension.armedImage]
+                : [];
+        }
+        return list.filter(item => item && typeof item.cardId === 'string');
     } catch {
-        return null;
+        return [];
     }
 }
 
-function writeArmedImage(value) {
+function writeArmedImages(list) {
     const metadata = ctx?.chatMetadata;
     if (!metadata) {
         return;
@@ -278,39 +296,53 @@ function writeArmedImage(value) {
     const current = metadata.extensions[NS] && typeof metadata.extensions[NS] === 'object'
         ? metadata.extensions[NS]
         : {};
-    metadata.extensions[NS] = { ...current, armedImage: value || null };
+    metadata.extensions[NS] = {
+        ...current,
+        armedImage: null,
+        armedImages: Array.isArray(list) ? list : [],
+    };
     try {
         (ctx.saveMetadataDebounced || ctx.saveMetadata)?.();
     } catch (error) {
-        console.warn('[card-deck] saving armed image failed', error);
+        console.warn('[card-deck] saving armed images failed', error);
     }
 }
 
 function isArmedFor(cardId) {
-    return readArmedImage()?.cardId === cardId;
+    return readArmedImages().some(item => item.cardId === cardId);
 }
 
-function armImage(card, image) {
+function armedEntry(card, image) {
+    const index = card.images.findIndex(item => item === image);
+    return {
+        cardId: card.id,
+        imageKey: image?.key || null,
+        imageIndex: index >= 0 ? index : Math.max(0, Number(card.activeImage) || 0),
+    };
+}
+
+function armImage(card, image, silent = false) {
     if (!card || !image) {
         return;
     }
-    const index = card.images.findIndex(item => item === image);
-    writeArmedImage({
-        cardId: card.id,
-        imageKey: image.key || null,
-        imageIndex: index >= 0 ? index : Math.max(0, Number(card.activeImage) || 0),
-    });
+    const next = readArmedImages().filter(item => item.cardId !== card.id);
+    next.push(armedEntry(card, image));
+    writeArmedImages(next);
     renderList();
-    toast('已开启：下一条消息会带上这张图');
+    if (!silent) {
+        toast('已开启：下一条消息会带上这张图');
+    }
 }
 
-function disarmImage(silent = false) {
-    if (!readArmedImage()) {
+function disarmImageFor(cardId, silent = false) {
+    const current = readArmedImages();
+    const next = current.filter(item => item.cardId !== cardId);
+    if (next.length === current.length) {
         return;
     }
-    writeArmedImage(null);
+    writeArmedImages(next);
     renderList();
-    if (els.imageStory && editing && isArmedFor(editing.id) === false) {
+    if (els.imageStory && editing && editing.id === cardId) {
         els.imageStory.checked = false;
     }
     if (!silent) {
@@ -318,32 +350,51 @@ function disarmImage(silent = false) {
     }
 }
 
-function syncActiveCard() {
-    const id = readActiveId();
-    const card = id ? findCard(id) : null;
-    if (id && !card) {
-        writeActiveId(null);
+function disarmAllArmed(silent = false) {
+    if (!readArmedImages().length) {
+        return;
     }
-    activeCardId = card?.id || null;
-    applyCharacterPrompt(card);
+    writeArmedImages([]);
+    renderList();
+    if (els.imageStory) {
+        els.imageStory.checked = false;
+    }
+    if (!silent) {
+        toast('已取消所有待发图片');
+    }
+}
+
+function syncActiveCast() {
+    const ids = readActiveIds();
+    const valid = ids.filter(id => findCard(id));
+    if (valid.length !== ids.length) {
+        writeActiveIds(valid);
+    }
+    activeCardIds = valid;
+    applyCharacterPrompt(activeCast());
     renderActiveBanner();
     renderList();
+}
+
+function activeCast() {
+    return activeCardIds.map(findCard).filter(Boolean);
 }
 
 /* ------------------------------------------------------------------ *
  * Invisible prompt injection
  * ------------------------------------------------------------------ */
 
-function applyCharacterPrompt(card) {
+function applyCharacterPrompt(cards) {
     if (!ctx?.setExtensionPrompt) {
         return;
     }
+    const list = (Array.isArray(cards) ? cards : [cards]).filter(Boolean);
     try {
         ctx.setExtensionPrompt(
             KEY_CHARACTER,
-            card ? buildCharacterBlock(card) : '',
-            card ? POSITION_IN_CHAT : -1,
-            card ? CHARACTER_DEPTH : 0,
+            list.length ? buildCastBlock(list) : '',
+            list.length ? POSITION_IN_CHAT : -1,
+            list.length ? CHARACTER_DEPTH : 0,
             false,
             ROLE_SYSTEM,
         );
@@ -365,7 +416,11 @@ function readPlayerInput() {
     return String(textarea?.value || '').trim();
 }
 
-function generateEntrance(card, playerInput = '') {
+function generateEntrance(cards, playerInput = '') {
+    const list = (Array.isArray(cards) ? cards : [cards]).filter(Boolean);
+    if (!list.length) {
+        return;
+    }
     if (generating) {
         toast('正在生成，稍等一下');
         return;
@@ -375,7 +430,7 @@ function generateEntrance(card, playerInput = '') {
         return;
     }
 
-    const mode = card.entrance?.mode;
+    const mode = list[0]?.entrance?.mode || ENTRANCE_MODES.NATURAL;
     let direction = playerInput;
     if (mode === ENTRANCE_MODES.INPUT && !direction) {
         direction = readPlayerInput();
@@ -386,7 +441,7 @@ function generateEntrance(card, playerInput = '') {
     }
 
     generating = true;
-    const instruction = buildEntranceInstruction(card, mode, card.entrance?.custom, direction);
+    const instruction = buildCastEntranceInstruction(list, mode, list[0]?.entrance?.custom, direction);
     try {
         ctx.setExtensionPrompt?.(
             KEY_ENTRANCE,
@@ -622,6 +677,7 @@ function buildPanel() {
         <div class="ttcd-head-actions">
             <button type="button" class="ttcd-icon-btn" data-act="new" title="新建角色卡" aria-label="新建角色卡"><i class="fa-solid fa-plus"></i></button>
             <button type="button" class="ttcd-icon-btn" data-act="import" title="导入角色卡（PNG / JSON）" aria-label="导入角色卡"><i class="fa-solid fa-file-import"></i></button>
+            <button type="button" class="ttcd-icon-btn" data-act="toggle-select" id="ttcd-select-btn" title="多选角色，一次性上场" aria-label="多选角色"><i class="fa-solid fa-check-double"></i></button>
             <button type="button" class="ttcd-icon-btn" data-act="close" title="关闭" aria-label="关闭"><i class="fa-solid fa-xmark"></i></button>
         </div>
     </header>
@@ -629,8 +685,8 @@ function buildPanel() {
     <div class="ttcd-active" id="ttcd-active" hidden>
         <div class="ttcd-active-main"><i class="fa-solid fa-user-check"></i><span>在场：<b id="ttcd-active-name"></b></span></div>
         <div class="ttcd-active-actions">
-            <button type="button" class="ttcd-btn ttcd-btn-small" data-act="reenter" title="让 ta 再出场一次"><i class="fa-solid fa-rotate-right"></i><span>再出场</span></button>
-            <button type="button" class="ttcd-btn ttcd-btn-small ttcd-btn-ghost" data-act="remove-active" title="撤下这张角色卡"><i class="fa-solid fa-xmark"></i><span>撤下</span></button>
+            <button type="button" class="ttcd-btn ttcd-btn-small" data-act="reenter" title="让在场角色再出场一次"><i class="fa-solid fa-rotate-right"></i><span>再出场</span></button>
+            <button type="button" class="ttcd-btn ttcd-btn-small ttcd-btn-ghost" data-act="remove-active" title="撤下全部在场角色"><i class="fa-solid fa-xmark"></i><span>撤下</span></button>
         </div>
     </div>
 
@@ -699,6 +755,13 @@ function buildPanel() {
         </footer>
     </form>
 
+    <div class="ttcd-select-bar" id="ttcd-select-bar" hidden>
+        <span>已选 <b id="ttcd-selected-count">0</b> 个</span>
+        <button type="button" class="ttcd-btn ttcd-btn-small" data-act="select-bring"><i class="fa-solid fa-user-plus"></i><span>一起上场</span></button>
+        <button type="button" class="ttcd-btn ttcd-btn-small ttcd-btn-primary" data-act="select-bring-image"><i class="fa-solid fa-images"></i><span>带图上场</span></button>
+        <button type="button" class="ttcd-btn ttcd-btn-small ttcd-btn-ghost" data-act="select-clear">取消</button>
+    </div>
+
     <div class="ttcd-toast" id="ttcd-toast" role="status" hidden></div>
     <input type="file" id="ttcd-file-images" accept="image/*" multiple hidden>
     <input type="file" id="ttcd-file-import" accept=".png,.json,image/png,application/json" hidden>
@@ -715,6 +778,9 @@ function buildPanel() {
         count: root.querySelector('#ttcd-count'),
         active: root.querySelector('#ttcd-active'),
         activeName: root.querySelector('#ttcd-active-name'),
+        selectBar: root.querySelector('#ttcd-select-bar'),
+        selectedCount: root.querySelector('#ttcd-selected-count'),
+        selectBtn: root.querySelector('#ttcd-select-btn'),
         editor: root.querySelector('#ttcd-editor'),
         name: root.querySelector('#ttcd-name'),
         text: root.querySelector('#ttcd-text'),
@@ -742,7 +808,11 @@ function bindPanelEvents() {
             if (row) {
                 const card = findCard(row.dataset.id);
                 if (card) {
-                    openEditor(card);
+                    if (selecting) {
+                        toggleSelected(card.id);
+                    } else {
+                        openEditor(card);
+                    }
                 }
             }
             return;
@@ -755,6 +825,8 @@ function bindPanelEvents() {
             openEditor(null);
         } else if (action === 'import') {
             els.fileImport.click();
+        } else if (action === 'toggle-select') {
+            toggleSelectMode();
         } else if (action === 'pick-images') {
             els.fileImages.click();
         } else if (action === 'set-image') {
@@ -778,12 +850,18 @@ function bindPanelEvents() {
                 cycleCardImage(card);
             }
         } else if (action === 'reenter') {
-            const card = findCard(activeCardId);
-            if (card) {
-                generateEntrance(card);
+            const cast = activeCast();
+            if (cast.length) {
+                generateEntrance(cast);
             }
         } else if (action === 'remove-active') {
             removeActiveCard();
+        } else if (action === 'select-bring') {
+            bringInCast(selectedCards(), false);
+        } else if (action === 'select-bring-image') {
+            bringInCast(selectedCards(), true);
+        } else if (action === 'select-clear') {
+            toggleSelectMode(false);
         }
     });
 
@@ -846,12 +924,55 @@ function syncEntranceFields() {
     els.inputField.hidden = mode !== ENTRANCE_MODES.INPUT;
 }
 
+function selectedCards() {
+    return [...selectedIds].map(findCard).filter(Boolean);
+}
+
+function toggleSelectMode(force) {
+    selecting = typeof force === 'boolean' ? force : !selecting;
+    if (!selecting) {
+        selectedIds.clear();
+    }
+    if (els.selectBtn) {
+        els.selectBtn.classList.toggle('is-active', selecting);
+    }
+    if (selecting && els.root?.dataset.view === 'editor') {
+        showList();
+        return;
+    }
+    renderList();
+}
+
+function toggleSelected(id) {
+    if (selectedIds.has(id)) {
+        selectedIds.delete(id);
+    } else {
+        selectedIds.add(id);
+    }
+    renderList();
+}
+
+function renderSelectBar() {
+    if (!els.selectBar) {
+        return;
+    }
+    els.selectBar.hidden = !selecting;
+    if (selecting && els.selectedCount) {
+        els.selectedCount.textContent = String(selectedIds.size);
+    }
+}
+
 function openPanel() {
     if (!els.root) {
         return;
     }
     els.root.hidden = false;
     setFabVisible(false);
+    selecting = false;
+    selectedIds.clear();
+    if (els.selectBtn) {
+        els.selectBtn.classList.remove('is-active');
+    }
     els.search.value = '';
     searchQuery = '';
     showList();
@@ -1010,12 +1131,14 @@ function renderList() {
         els.count.textContent = cards.length ? String(cards.length) : '';
     }
     renderActiveBanner();
+    renderSelectBar();
 }
 
 function renderCardRow(card) {
-    const isActive = card.id === activeCardId;
+    const isActive = activeCardIds.includes(card.id);
+    const picked = selecting && selectedIds.has(card.id);
     const row = document.createElement('article');
-    row.className = `ttcd-card${isActive ? ' is-active' : ''}`;
+    row.className = `ttcd-card${isActive ? ' is-active' : ''}${picked ? ' is-picked' : ''}${selecting ? ' is-selecting' : ''}`;
     row.dataset.id = card.id;
 
     const cover = document.createElement('div');
@@ -1037,6 +1160,12 @@ function renderCardRow(card) {
     const nameText = document.createElement('span');
     nameText.textContent = card.name;
     nameLine.appendChild(nameText);
+    if (selecting) {
+        const pick = document.createElement('span');
+        pick.className = `ttcd-pick${picked ? ' is-picked' : ''}`;
+        pick.innerHTML = picked ? '<i class="fa-solid fa-check"></i>' : '';
+        nameLine.appendChild(pick);
+    }
     if (isActive) {
         const badge = document.createElement('span');
         badge.className = 'ttcd-badge';
@@ -1056,16 +1185,18 @@ function renderCardRow(card) {
 
     const actions = document.createElement('div');
     actions.className = 'ttcd-card-actions';
-    const bring = makeButton(
-        isActive ? '再出场' : '上场',
-        isActive ? 'fa-rotate-right' : 'fa-user-plus',
-        'bring-in',
-        isActive ? '让这张卡再出场一次' : '让这个角色上场',
-    );
-    bring.classList.add('ttcd-btn-primary');
-    actions.appendChild(bring);
+    if (!selecting) {
+        const bring = makeButton(
+            isActive ? '再出场' : '上场',
+            isActive ? 'fa-rotate-right' : 'fa-user-plus',
+            'bring-in',
+            isActive ? '让这张卡再出场一次' : '让这个角色上场',
+        );
+        bring.classList.add('ttcd-btn-primary');
+        actions.appendChild(bring);
+    }
 
-    if (card.images.length > 1) {
+    if (!selecting && card.images.length > 1) {
         const cycle = document.createElement('span');
         cycle.className = 'ttcd-cover-cycle';
         cycle.dataset.act = 'cycle-image';
@@ -1115,12 +1246,13 @@ function renderActiveBanner() {
     if (!els.active) {
         return;
     }
-    const card = activeCardId ? findCard(activeCardId) : null;
-    if (!card) {
+    const cast = activeCast();
+    if (!cast.length) {
         els.active.hidden = true;
         return;
     }
-    els.activeName.textContent = card.name;
+    const names = cast.map(card => card.name).join('、');
+    els.activeName.textContent = names.length > 42 ? `${names.slice(0, 41)}…` : names;
     els.active.hidden = false;
 }
 
@@ -1221,14 +1353,14 @@ async function saveEditor() {
         }
     }
 
-    if (activeCardId === id) {
-        applyCharacterPrompt(record);
+    if (activeCardIds.includes(id)) {
+        applyCharacterPrompt(activeCast());
     }
 
     if (record.images.length && els.imageStory.checked) {
-        armImage(record, activeImageOf(record));
-    } else if (readArmedImage()?.cardId === record.id) {
-        disarmImage(true);
+        armImage(record, activeImageOf(record), true);
+    } else if (isArmedFor(record.id)) {
+        disarmImageFor(record.id, true);
     }
 
     clearPendingUrls();
@@ -1251,10 +1383,13 @@ async function deleteEditing() {
         }
     }
     cards = cards.filter(item => item.id !== editing.id);
-    if (activeCardId === editing.id) {
-        activeCardId = null;
-        writeActiveId(null);
-        applyCharacterPrompt(null);
+    if (activeCardIds.includes(editing.id)) {
+        activeCardIds = activeCardIds.filter(id => id !== editing.id);
+        writeActiveIds(activeCardIds);
+        applyCharacterPrompt(activeCast());
+    }
+    if (isArmedFor(editing.id)) {
+        disarmImageFor(editing.id, true);
     }
     try {
         await persistCards();
@@ -1282,9 +1417,20 @@ async function confirmDialog(text) {
  * Bring the character in
  * ------------------------------------------------------------------ */
 
-async function bringIn(card) {
+function bringIn(card) {
+    return bringInCast([card], false);
+}
+
+async function bringInCast(cards, withImages = false) {
+    const cast = [...new Map((Array.isArray(cards) ? cards : [cards])
+        .filter(Boolean)
+        .map(card => [card.id, card])).values()];
+    if (!cast.length) {
+        toast('先选至少一个角色');
+        return;
+    }
     if (entering) {
-        toast('正在准备出场，稍等');
+        toast('正在准备上场，稍等');
         return;
     }
     if (!ctx) {
@@ -1300,35 +1446,45 @@ async function bringIn(card) {
         return;
     }
 
-    const mode = card.entrance?.mode;
-    if (mode === ENTRANCE_MODES.INPUT && !readPlayerInput()) {
-        toast('先在输入框写一句，想让 ta 怎么出场');
+    const inputCard = cast.find(card => card.entrance?.mode === ENTRANCE_MODES.INPUT);
+    if (inputCard && !readPlayerInput()) {
+        toast('先在输入框写一句，想让他们怎么出场');
         return;
     }
-
-    const direction = mode === ENTRANCE_MODES.INPUT ? readPlayerInput() : '';
-    const waitForImage = isArmedFor(card.id);
+    const direction = inputCard ? readPlayerInput() : '';
 
     entering = true;
     try {
-        activeCardId = card.id;
-        writeActiveId(card.id);
-        applyCharacterPrompt(card);
+        if (withImages) {
+            for (const card of cast) {
+                const image = activeImageOf(card);
+                if (image) {
+                    armImage(card, image, true);
+                }
+            }
+        }
+        const waitForImage = cast.some(card => isArmedFor(card.id));
+
+        activeCardIds = cast.map(card => card.id);
+        writeActiveIds(activeCardIds);
+        applyCharacterPrompt(cast);
         renderActiveBanner();
         renderList();
         closePanel();
+        if (selecting) {
+            toggleSelectMode(false);
+        }
 
         if (settings.autoGenerate && !waitForImage) {
-            generateEntrance(card, direction);
+            generateEntrance(cast, direction);
             return;
         }
 
-        const instruction = buildEntranceInstruction(
-            card,
-            mode,
-            card.entrance?.custom,
-            direction,
-        );
+        const mode = cast.length === 1
+            ? (cast[0].entrance?.mode || ENTRANCE_MODES.NATURAL)
+            : (inputCard ? ENTRANCE_MODES.INPUT : ENTRANCE_MODES.NATURAL);
+        const custom = cast.length === 1 ? cast[0].entrance?.custom : '';
+        const instruction = buildCastEntranceInstruction(cast, mode, custom, direction);
         try {
             ctx.setExtensionPrompt(
                 KEY_ENTRANCE,
@@ -1342,10 +1498,11 @@ async function bringIn(card) {
             console.warn('[card-deck] injecting entrance prompt failed', error);
         }
 
+        const names = cast.map(card => card.name).join('、');
         if (waitForImage) {
-            toast(`「${card.name}」已上场；下一条消息会带上图，角色在那条回复里出场`);
+            toast(`「${names}」已上场；下一条消息会带上图，他们在那条回复里出场`);
         } else {
-            toast(`「${card.name}」已上场，等你下次发言时出场`);
+            toast(`「${names}」已上场，等你下次发言时出场`);
         }
     } finally {
         entering = false;
@@ -1353,13 +1510,14 @@ async function bringIn(card) {
 }
 
 function removeActiveCard() {
-    activeCardId = null;
-    writeActiveId(null);
-    applyCharacterPrompt(null);
+    activeCardIds = [];
+    writeActiveIds([]);
+    applyCharacterPrompt([]);
     clearEntrancePrompt();
+    disarmAllArmed(true);
     renderActiveBanner();
     renderList();
-    toast('已撤下角色卡');
+    toast('已撤下全部角色');
 }
 
 async function cycleCardImage(card) {
@@ -1526,13 +1684,8 @@ function mountEntryPoints() {
  * ------------------------------------------------------------------ */
 
 async function onMessageSent(messageId) {
-    const armed = readArmedImage();
-    if (!armed || !ctx) {
-        return;
-    }
-    const card = findCard(armed.cardId);
-    if (!card) {
-        disarmImage(true);
+    const armed = readArmedImages();
+    if (!armed.length || !ctx) {
         return;
     }
 
@@ -1543,42 +1696,60 @@ async function onMessageSent(messageId) {
     if (!message || !message.is_user) {
         return;
     }
-    if (Array.isArray(message.extra?.media) && message.extra.media.length) {
-        disarmImage(true);
+
+    const media = [];
+    const seenCards = new Set();
+    for (const entry of armed) {
+        if (seenCards.has(entry.cardId)) {
+            continue;
+        }
+        seenCards.add(entry.cardId);
+        const card = findCard(entry.cardId);
+        if (!card) {
+            continue;
+        }
+        let image = null;
+        if (entry.imageKey) {
+            image = card.images.find(item => item.key === entry.imageKey) || null;
+        }
+        if (!image && Number.isInteger(entry.imageIndex)) {
+            image = card.images[entry.imageIndex] || null;
+        }
+        if (!image) {
+            image = activeImageOf(card);
+        }
+        if (!image) {
+            continue;
+        }
+        try {
+            const url = await uploadImageFor(card, image);
+            media.push({ url, type: 'image', title: card.name, source: 'upload' });
+        } catch (error) {
+            console.warn('[card-deck] uploading character image failed', error);
+        }
+    }
+
+    if (!media.length) {
+        toast('图片没带上：读取或上传失败了');
+        disarmAllArmed(true);
         return;
     }
 
-    let image = null;
-    if (armed.imageKey) {
-        image = card.images.find(item => item.key === armed.imageKey) || null;
-    }
-    if (!image && Number.isInteger(armed.imageIndex)) {
-        image = card.images[armed.imageIndex] || null;
-    }
-    if (!image) {
-        image = activeImageOf(card);
-    }
-    if (!image) {
-        disarmImage(true);
-        return;
-    }
-
+    message.extra = message.extra || {};
+    const existing = Array.isArray(message.extra.media) ? message.extra.media : [];
+    message.extra.media = [...existing, ...media];
+    message.extra.inline_image = true;
     try {
-        const url = await uploadImageFor(card, image);
-        message.extra = message.extra || {};
-        message.extra.media = [{ url, type: 'image', title: card.name, source: 'upload' }];
-        message.extra.inline_image = true;
         await ctx.saveChat?.();
         if (ctx.powerUserSettings?.media_inlining === false) {
             toast('图片已随消息发出，但「媒体内联」关着，模型可能看不到');
         } else {
-            toast('图片已随这条消息发给 AI');
+            toast(media.length > 1 ? `已带上 ${media.length} 张图` : '图片已随这条消息发给 AI');
         }
     } catch (error) {
-        console.error('[card-deck] attaching image to message failed', error);
-        toast(`图片没带上：${shortError(error)}`);
+        console.warn('[card-deck] saveChat failed', error);
     } finally {
-        disarmImage(true);
+        disarmAllArmed(true);
     }
 }
 
@@ -1593,7 +1764,7 @@ function bindChatEvents() {
     try {
         if (ctx.eventTypes?.CHAT_CHANGED) {
             ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => {
-                window.setTimeout(syncActiveCard, 250);
+                window.setTimeout(syncActiveCast, 250);
             });
         }
         if (ctx.eventTypes?.MESSAGE_RECEIVED) {

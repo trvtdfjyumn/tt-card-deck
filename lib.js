@@ -168,19 +168,29 @@ export function normalizeTavernCard(raw) {
  * It never becomes a chat message.
  * @param {{ name?: string, text?: string }} card
  */
-export function buildCharacterBlock(card) {
-    const name = text(card?.name) || '这位角色';
-    const body = text(card?.text) || '（这张卡没有写设定，按名字和语境自然发挥。）';
+export function buildCastBlock(cards) {
+    const list = (Array.isArray(cards) ? cards : [cards]).filter(Boolean);
+    if (!list.length) {
+        return '';
+    }
+    const sections = list.map(card => {
+        const name = text(card?.name) || '这位角色';
+        const body = text(card?.text) || '（这张卡没有写设定，按名字和语境自然发挥。）';
+        return [`【故事角色：${name}】`, body].join('\n');
+    });
     return [
-        `【故事角色：${name}】`,
-        body,
+        ...sections,
         '',
         '【叙述规则】',
         '1. 你是这个故事的叙述者，用第三人称描写剧情、环境、动作和对话。',
-        `2. 「${name}」是故事中的角色，由你描写 ta 的言行；不要整段切换成 ta 的第一人称视角。`,
+        '2. 上面这些角色都是故事中的角色，由你描写他们的言行；不要整段切换成他们的第一人称视角。',
         '3. 不要替用户行动、说话或做决定。',
-        '4. 不要复述、解释或提到这份角色设定；用户看不到它。',
-    ].join('\n');
+        '4. 不要复述、解释或提到这些角色设定；用户看不到它们。',
+    ].join('\n\n');
+}
+
+export function buildCharacterBlock(card) {
+    return buildCastBlock([card]);
 }
 
 /**
@@ -215,6 +225,25 @@ export function buildEntranceInstruction(card, mode = ENTRANCE_MODES.NATURAL, cu
         default:
             return natural;
     }
+}
+
+export function buildCastEntranceInstruction(cards, mode = ENTRANCE_MODES.NATURAL, custom = '', playerInput = '') {
+    const list = (Array.isArray(cards) ? cards : [cards]).filter(Boolean);
+    if (list.length <= 1) {
+        return buildEntranceInstruction(list[0], mode, custom, playerInput);
+    }
+    const names = list.map(card => text(card?.name) || '这位角色').join('、');
+    const direction = text(playerInput);
+    if (mode === ENTRANCE_MODES.INPUT && direction) {
+        return `按照玩家刚刚写下的出场要求，让这些角色一起出场：${names}。\n\n${direction}\n\n用第三人称叙述带出他们，不要复述或解释这段要求。`;
+    }
+    if (mode === ENTRANCE_MODES.CUSTOM && text(custom)) {
+        return `${text(custom)}\n\n（这一段要让这些角色一起出场：${names}）`;
+    }
+    if (mode === ENTRANCE_MODES.NARRATION) {
+        return `先用一小段第三人称旁白描写这些角色如何进入当前场景：${names}。然后分别描写他们的言行。不要提到角色设定。`;
+    }
+    return `在下一段剧情里让这些角色一起出场：${names}。先用一小段动作或环境描写带出他们，再分别描写他们的言行。不要解释，也不要提到角色设定。`;
 }
 
 /** Single-line preview for the card list. */
