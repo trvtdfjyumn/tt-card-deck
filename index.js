@@ -42,9 +42,11 @@ let generating = false;
 let els = {};
 let toastTimer = null;
 let imageSalt = 0;
+let entering = false;
 
 const imageUrlCache = new Map();
 const pendingUrls = new Map();
+const uploadCache = new Map();
 
 /* ------------------------------------------------------------------ *
  * Boot
@@ -463,6 +465,85 @@ function blobToDataUrl(blob) {
     });
 }
 
+async function blobToBase64(blob) {
+    const dataUrl = await blobToDataUrl(blob);
+    return dataUrl.slice(dataUrl.indexOf(',') + 1);
+}
+
+async function uploadImageFor(card, image) {
+    const cacheKey = image.key || '';
+    if (cacheKey && uploadCache.has(cacheKey)) {
+        return uploadCache.get(cacheKey);
+    }
+    const blob = await getImageBlob(image);
+    if (!blob) {
+        throw new Error('图片读取失败');
+    }
+    const response = await fetch('/api/images/upload', {
+        method: 'POST',
+        headers: ctx?.getRequestHeaders
+            ? ctx.getRequestHeaders()
+            : { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            image: await blobToBase64(blob),
+            format: extFromMime(blob.type),
+            ch_name: 'card-deck',
+            filename: `card_${card.id}`,
+        }),
+    });
+    if (!response.ok) {
+        throw new Error(`上传图片失败（HTTP ${response.status}）`);
+    }
+    const data = await response.json().catch(() => null);
+    if (!data?.path) {
+        throw new Error('上传图片失败（没有返回路径）');
+    }
+    if (cacheKey) {
+        uploadCache.set(cacheKey, data.path);
+    }
+    return data.path;
+}
+
+async function sendCharacterImage(card) {
+    const image = activeImageOf(card);
+    if (!image) {
+        return false;
+    }
+    const url = await uploadImageFor(card, image);
+    const message = {
+        name: ctx.name1 || 'You',
+        is_user: true,
+        is_system: false,
+        send_date: Date.now(),
+        mes: '（角色形象参考）',
+        extra: {
+            media: [{ url, type: 'image', title: card.name, source: 'upload' }],
+            inline_image: true,
+        },
+    };
+    ctx.chat.push(message);
+    const messageId = ctx.chat.length - 1;
+    try {
+        await ctx.saveChat?.();
+    } catch (error) {
+        console.warn('[card-deck] saveChat failed', error);
+    }
+    try {
+        ctx.addOneMessage?.(message);
+    } catch (error) {
+        console.warn('[card-deck] addOneMessage failed', error);
+    }
+    try {
+        await ctx.eventSource?.emit?.(ctx.eventTypes?.MESSAGE_SENT, messageId);
+    } catch (error) {
+        console.warn('[card-deck] MESSAGE_SENT emit failed', error);
+    }
+    if (ctx.powerUserSettings?.media_inlining === false) {
+        toast('图片已发出，但「媒体内联」关着，模型可能看不到图');
+    }
+    return true;
+}
+
 async function normalizeImage(file) {
     if (!file) {
         throw new Error('没有选择图片');
@@ -663,7 +744,7 @@ function bindPanelEvents() {
             const row = actionEl.closest('.ttcd-card');
             const card = row ? findCard(row.dataset.id) : null;
             if (card) {
-                bringIn(card);
+                bringIn(card, actionEl.dataset.withImage === '1');
             }
         } else if (action === 'cycle-image') {
             const row = actionEl.closest('.ttcd-card');
@@ -949,10 +1030,20 @@ function renderCardRow(card) {
         'bring-in',
         isActive ? '让这张卡再出场一次' : '让这个角色上场',
     );
+    bring.dataset.withImage = '0';
     bring.classList.add('ttcd-btn-primary');
-    actions.appendChild(bring);
+    const bringWithImage = makeButton('带图', 'fa-image', 'bring-in', '把当前这张图和角色卡一起发给 AI');
+    bringWithImage.dataset.withImage = '1';
+    bringWithImage.disabled = card.images.length === 0;
+    actions.append(bring, bringWithImage);
+
     if (card.images.length > 1) {
-        actions.appendChild(makeButton('换图', 'fa-images', 'cycle-image', '换下一张图'));
+        const cycle = document.createElement('span');
+        cycle.className = 'ttcd-cover-cycle';
+        cycle.dataset.act = 'cycle-image';
+        cycle.title = '换下一张图';
+        cycle.innerHTML = '<i class="fa-solid fa-rotate"></i>';
+        cover.appendChild(cycle);
     }
 
     row.append(cover, main, actions);
@@ -982,11 +1073,12 @@ async function loadCover(cover, card) {
     const img = new Image();
     img.alt = '';
     img.src = url;
-    const count = cover.querySelector('.ttcd-cover-count');
+    const overlays = Array.from(cover.children).filter(element =>
+        element.classList.contains('ttcd-cover-count') || element.classList.contains('ttcd-cover-cycle'));
     cover.textContent = '';
     cover.appendChild(img);
-    if (count) {
-        cover.appendChild(count);
+    for (const overlay of overlays) {
+        cover.appendChild(overlay);
     }
     cover.classList.add('has-image');
 }
@@ -1156,7 +1248,11 @@ async function confirmDialog(text) {
  * Bring the character in
  * ------------------------------------------------------------------ */
 
-function bringIn(card) {
+async function bringIn(card, withImage = false) {
+    if (entering) {
+        toast('正在准备出场，稍等');
+        return;
+    }
     if (!ctx) {
         toast('酒馆还没就绪，稍后再试');
         return;
@@ -1172,46 +1268,68 @@ function bringIn(card) {
 
     const mode = card.entrance?.mode;
     if (mode === ENTRANCE_MODES.INPUT && !readPlayerInput()) {
-        toast('先输入框里写一句，想让 ta 怎么出场');
+        toast('先在输入框写一句，想让 ta 怎么出场');
         return;
     }
 
-    activeCardId = card.id;
-    writeActiveId(card.id);
-    applyCharacterPrompt(card);
-    renderActiveBanner();
-    renderList();
+    const direction = mode === ENTRANCE_MODES.INPUT ? readPlayerInput() : '';
+    const wantsImage = withImage && card.images.length > 0;
 
-    if (settings.autoGenerate) {
+    entering = true;
+    try {
+        activeCardId = card.id;
+        writeActiveId(card.id);
+        applyCharacterPrompt(card);
+        renderActiveBanner();
+        renderList();
         closePanel();
-        generateEntrance(card, mode === ENTRANCE_MODES.INPUT ? readPlayerInput() : '');
-        return;
-    }
 
-    if (mode === ENTRANCE_MODES.INPUT) {
-        const instruction = buildEntranceInstruction(
-            card,
-            mode,
-            card.entrance?.custom,
-            readPlayerInput(),
-        );
-        try {
-            ctx.setExtensionPrompt(
-                KEY_ENTRANCE,
-                instruction,
-                POSITION_IN_CHAT,
-                ENTRANCE_DEPTH,
-                false,
-                ROLE_SYSTEM,
-            );
-        } catch (error) {
-            console.warn('[card-deck] injecting entrance prompt failed', error);
+        if (wantsImage) {
+            try {
+                await sendCharacterImage(card);
+            } catch (error) {
+                console.error('[card-deck] sending character image failed', error);
+                toast(`图片没发出去：${shortError(error)}`);
+            }
+            if (settings.autoGenerate) {
+                generateEntrance(card, direction);
+            } else {
+                toast(`图和「${card.name}」已就位，等你下次发言时出场`);
+            }
+            return;
         }
-        toast(`「${card.name}」已上场，下次回复会按输入框内容出场`);
-    } else {
-        toast(`「${card.name}」已上场，等你下次发言时出场`);
+
+        if (settings.autoGenerate) {
+            generateEntrance(card, direction);
+            return;
+        }
+
+        if (mode === ENTRANCE_MODES.INPUT) {
+            const instruction = buildEntranceInstruction(
+                card,
+                mode,
+                card.entrance?.custom,
+                direction,
+            );
+            try {
+                ctx.setExtensionPrompt(
+                    KEY_ENTRANCE,
+                    instruction,
+                    POSITION_IN_CHAT,
+                    ENTRANCE_DEPTH,
+                    false,
+                    ROLE_SYSTEM,
+                );
+            } catch (error) {
+                console.warn('[card-deck] injecting entrance prompt failed', error);
+            }
+            toast(`「${card.name}」已上场，下次回复会按输入框内容出场`);
+        } else {
+            toast(`「${card.name}」已上场，等你下次发言时出场`);
+        }
+    } finally {
+        entering = false;
     }
-    closePanel();
 }
 
 function removeActiveCard() {

@@ -263,6 +263,22 @@
     display: block;
 }
 
+.ttcd-cover-cycle {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 20px;
+    height: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.62);
+    color: #fff;
+    font-size: 10px;
+    line-height: 1;
+}
+
 .ttcd-cover-count {
     position: absolute;
     right: 3px;
@@ -696,6 +712,7 @@
 
     .ttcd-card-actions {
         flex-direction: column;
+        gap: 4px;
     }
 
     .ttcd-card-actions .ttcd-btn span {
@@ -703,9 +720,10 @@
     }
 
     .ttcd-card-actions .ttcd-btn {
-        width: 38px;
-        height: 34px;
+        width: 34px;
+        height: 30px;
         padding: 0;
+        font-size: 11px;
     }
 
     .ttcd-gallery {
