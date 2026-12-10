@@ -31,12 +31,16 @@ const MAX_IMAGE_EDGE = 1024;
 const IMAGE_QUALITY = 0.86;
 const MAX_ORIGINAL_BYTES = 2.5 * 1024 * 1024;
 const PANEL_ID = 'ttcd-root';
+const DEFAULT_FOLDER_ID = 'default';
 
 let ctx = null;
 let store = null;
 let cards = [];
 let settings = { ...DEFAULT_SETTINGS };
 let activeCardIds = [];
+let folders = [{ id: DEFAULT_FOLDER_ID, name: '默认' }];
+let currentFolderId = DEFAULT_FOLDER_ID;
+let folderEditing = false;
 let selecting = false;
 const selectedIds = new Set();
 let editing = null;
@@ -166,14 +170,53 @@ async function storeSet(key, value) {
 }
 
 async function loadState() {
+    const savedFolders = await storeGet('folders');
+    normalizeFolders(savedFolders);
+    if (savedFolders === null) {
+        await persistFolders();
+    }
+
     const savedCards = await storeGet('cards');
     if (Array.isArray(savedCards)) {
-        cards = savedCards.filter(isCardRecord).map(normalizeRecord);
+        const known = new Set(folders.map(folder => folder.id));
+        cards = savedCards.filter(isCardRecord).map(value => normalizeRecord(value, known));
     }
     const savedSettings = await storeGet('settings');
     if (savedSettings && typeof savedSettings === 'object' && !Array.isArray(savedSettings)) {
         settings = { ...DEFAULT_SETTINGS, ...savedSettings };
     }
+}
+
+function normalizeFolders(raw) {
+    const list = [];
+    const seen = new Set();
+    if (raw && Array.isArray(raw.folders)) {
+        for (const folder of raw.folders) {
+            if (!folder || typeof folder !== 'object') {
+                continue;
+            }
+            const id = typeof folder.id === 'string' && folder.id ? folder.id : makeId();
+            if (seen.has(id)) {
+                continue;
+            }
+            seen.add(id);
+            const name = typeof folder.name === 'string' && folder.name.trim()
+                ? folder.name.trim().slice(0, 48)
+                : '未命名文件夹';
+            list.push({ id, name });
+        }
+    }
+    if (!list.some(folder => folder.id === DEFAULT_FOLDER_ID)) {
+        list.unshift({ id: DEFAULT_FOLDER_ID, name: '默认' });
+    }
+    folders = list;
+    currentFolderId = list.some(folder => folder.id === raw?.currentFolderId)
+        ? raw.currentFolderId
+        : (list.some(folder => folder.id === DEFAULT_FOLDER_ID) ? DEFAULT_FOLDER_ID : list[0].id);
+}
+
+async function persistFolders() {
+    await storeSet('folders', { folders, currentFolderId });
 }
 
 function isCardRecord(value) {
@@ -182,7 +225,7 @@ function isCardRecord(value) {
         && typeof value.name === 'string';
 }
 
-function normalizeRecord(value) {
+function normalizeRecord(value, knownFolders = new Set([DEFAULT_FOLDER_ID])) {
     const now = Date.now();
     const entrance = value.entrance && typeof value.entrance === 'object' ? value.entrance : {};
 
@@ -212,6 +255,7 @@ function normalizeRecord(value) {
         text: typeof value.text === 'string' ? value.text : '',
         images,
         activeImage,
+        folderId: knownFolders.has(value.folderId) ? value.folderId : DEFAULT_FOLDER_ID,
         firstMessage: typeof value.firstMessage === 'string' ? value.firstMessage : '',
         entrance: {
             mode: Object.values(ENTRANCE_MODES).includes(entrance.mode) ? entrance.mode : ENTRANCE_MODES.NATURAL,
@@ -729,6 +773,14 @@ function buildPanel() {
         <button type="button" class="ttcd-btn ttcd-btn-small ttcd-btn-ghost" data-act="pending-clear" title="取消待发角色"><i class="fa-solid fa-xmark"></i><span>取消</span></button>
     </div>
 
+    <div class="ttcd-folder-bar">
+        <div class="ttcd-folders" id="ttcd-folders"></div>
+        <div class="ttcd-folder-actions">
+            <button type="button" class="ttcd-icon-btn ttcd-folder-btn" data-act="new-folder" title="新建文件夹" aria-label="新建文件夹"><i class="fa-solid fa-folder-plus"></i></button>
+            <button type="button" class="ttcd-icon-btn ttcd-folder-btn" data-act="toggle-folder-edit" id="ttcd-folder-edit-btn" title="管理文件夹" aria-label="管理文件夹"><i class="fa-solid fa-pen"></i></button>
+        </div>
+    </div>
+
     <div class="ttcd-view ttcd-view-list" data-view="list">
         <div class="ttcd-toolbar">
             <input id="ttcd-search" class="ttcd-input" type="search" placeholder="搜名字或设定…" autocomplete="off">
@@ -750,6 +802,10 @@ function buildPanel() {
             <label class="ttcd-field">
                 <span>名字</span>
                 <input id="ttcd-name" class="ttcd-input" maxlength="80" placeholder="角色名字">
+            </label>
+            <label class="ttcd-field">
+                <span>文件夹</span>
+                <select id="ttcd-folder" class="ttcd-input ttcd-select"></select>
             </label>
             <label class="ttcd-field">
                 <span>设定 / 角色卡正文</span>
@@ -818,6 +874,9 @@ function buildPanel() {
         active: root.querySelector('#ttcd-active'),
         activeName: root.querySelector('#ttcd-active-name'),
         pending: root.querySelector('#ttcd-pending'),
+        folders: root.querySelector('#ttcd-folders'),
+        folderEditBtn: root.querySelector('#ttcd-folder-edit-btn'),
+        folderSelect: root.querySelector('#ttcd-folder'),
         pendingName: root.querySelector('#ttcd-pending-name'),
         selectBar: root.querySelector('#ttcd-select-bar'),
         selectedCount: root.querySelector('#ttcd-selected-count'),
@@ -864,6 +923,16 @@ function bindPanelEvents() {
             closePanel();
         } else if (action === 'new') {
             openEditor(null);
+        } else if (action === 'new-folder') {
+            createFolder();
+        } else if (action === 'toggle-folder-edit') {
+            folderEditing = !folderEditing;
+            renderFolders();
+        } else if (action === 'delete-folder') {
+            const folder = folders.find(item => item.id === actionEl.dataset.id);
+            if (folder) {
+                deleteFolder(folder);
+            }
         } else if (action === 'import') {
             els.fileImport.click();
         } else if (action === 'toggle-select') {
@@ -1072,6 +1141,7 @@ function openEditor(card) {
             images: [],
             originalImages: [],
             activeImage: 0,
+            folderId: currentFolderId,
             firstMessage: '',
             entrance: { mode: ENTRANCE_MODES.NATURAL, custom: '' },
             createdAt: 0,
@@ -1082,6 +1152,18 @@ function openEditor(card) {
     clearPendingUrls();
     els.name.value = editing.name || '';
     els.text.value = editing.text || '';
+    if (els.folderSelect) {
+        els.folderSelect.textContent = '';
+        for (const folder of folders) {
+            const option = document.createElement('option');
+            option.value = folder.id;
+            option.textContent = folder.name;
+            els.folderSelect.appendChild(option);
+        }
+        els.folderSelect.value = folders.some(folder => folder.id === editing.folderId)
+            ? editing.folderId
+            : currentFolderId;
+    }
     els.entrance.value = editing.entrance?.mode || ENTRANCE_MODES.NATURAL;
     els.custom.value = editing.entrance?.custom || '';
     syncEntranceFields();
@@ -1162,12 +1244,135 @@ function renderGallery() {
  * UI — card list
  * ------------------------------------------------------------------ */
 
+function folderCounts() {
+    const counts = new Map();
+    for (const card of cards) {
+        counts.set(card.folderId, (counts.get(card.folderId) || 0) + 1);
+    }
+    return counts;
+}
+
+function renderFolders() {
+    if (!els.folders) {
+        return;
+    }
+    els.folders.textContent = '';
+    const counts = folderCounts();
+    for (const folder of folders) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = `ttcd-folder${folder.id === currentFolderId ? ' is-active' : ''}`;
+        chip.title = folderEditing ? '点击重命名' : `切到「${folder.name}」`;
+
+        const name = document.createElement('span');
+        name.textContent = folder.name;
+        const count = document.createElement('em');
+        count.textContent = String(counts.get(folder.id) || 0);
+        chip.append(name, count);
+
+        if (folderEditing && folder.id !== DEFAULT_FOLDER_ID) {
+            const remove = document.createElement('span');
+            remove.className = 'ttcd-folder-x';
+            remove.dataset.act = 'delete-folder';
+            remove.dataset.id = folder.id;
+            remove.title = '删除文件夹';
+            remove.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+            chip.appendChild(remove);
+        }
+
+        chip.addEventListener('click', event => {
+            if (event.target.closest('[data-act]')) {
+                return;
+            }
+            if (folderEditing) {
+                renameFolder(folder);
+            } else {
+                selectFolder(folder.id);
+            }
+        });
+
+        els.folders.appendChild(chip);
+    }
+    if (els.folderEditBtn) {
+        els.folderEditBtn.classList.toggle('is-active', folderEditing);
+    }
+}
+
+function selectFolder(folderId) {
+    if (!folders.some(folder => folder.id === folderId)) {
+        return;
+    }
+    currentFolderId = folderId;
+    persistFolders().catch(error => console.warn('[card-deck] save folders failed', error));
+    renderList();
+}
+
+async function promptText(title, defaultValue = '') {
+    try {
+        if (ctx?.callGenericPopup && ctx?.POPUP_TYPE && ctx.POPUP_TYPE.INPUT !== undefined) {
+            const result = await ctx.callGenericPopup(title, ctx.POPUP_TYPE.INPUT, defaultValue);
+            return typeof result === 'string' ? result.trim() : '';
+        }
+    } catch (error) {
+        console.warn('[card-deck] input popup failed', error);
+    }
+    const result = window.prompt(title, defaultValue);
+    return String(result || '').trim();
+}
+
+async function createFolder() {
+    const name = await promptText('文件夹名字', '新文件夹');
+    if (!name) {
+        return;
+    }
+    const folder = { id: makeId(), name: name.slice(0, 48) };
+    folders.push(folder);
+    currentFolderId = folder.id;
+    await persistFolders();
+    renderList();
+    toast(`已新建「${folder.name}」`);
+}
+
+async function renameFolder(folder) {
+    const name = await promptText('重命名文件夹', folder.name);
+    if (!name || name === folder.name) {
+        return;
+    }
+    folder.name = name.slice(0, 48);
+    await persistFolders();
+    renderFolders();
+}
+
+async function deleteFolder(folder) {
+    if (!folder || folder.id === DEFAULT_FOLDER_ID) {
+        return;
+    }
+    const confirmed = await confirmDialog(`删除文件夹「${folder.name}」？里面的角色会移到「默认」。`);
+    if (!confirmed) {
+        return;
+    }
+    for (const card of cards) {
+        if (card.folderId === folder.id) {
+            card.folderId = DEFAULT_FOLDER_ID;
+        }
+    }
+    folders = folders.filter(item => item.id !== folder.id);
+    if (currentFolderId === folder.id) {
+        currentFolderId = DEFAULT_FOLDER_ID;
+    }
+    await persistCards();
+    await persistFolders();
+    renderList();
+    toast('文件夹已删除，角色移到了「默认」');
+}
+
 function renderList() {
     if (!els.list) {
         return;
     }
     const query = searchQuery;
-    const filtered = cards.filter(card => {
+    const inFolder = cards.filter(card => card.folderId === currentFolderId);
+    const filtered = inFolder.filter(card => {
         if (!query) {
             return true;
         }
@@ -1179,13 +1384,14 @@ function renderList() {
         els.list.appendChild(renderCardRow(card));
     }
 
-    els.empty.hidden = cards.length > 0;
-    els.nomatch.hidden = !(cards.length > 0 && filtered.length === 0);
+    els.empty.hidden = inFolder.length > 0;
+    els.nomatch.hidden = !(inFolder.length > 0 && filtered.length === 0);
     if (els.count) {
         els.count.textContent = cards.length ? String(cards.length) : '';
     }
     renderActiveBanner();
     renderPending();
+    renderFolders();
     renderSelectBar();
 }
 
@@ -1401,6 +1607,9 @@ async function saveEditor() {
         text,
         images: finalImages,
         activeImage,
+        folderId: folders.some(folder => folder.id === els.folderSelect?.value)
+            ? els.folderSelect.value
+            : currentFolderId,
         firstMessage: editing?.firstMessage || '',
         entrance: {
             mode: els.entrance.value || ENTRANCE_MODES.NATURAL,
@@ -1415,6 +1624,10 @@ async function saveEditor() {
         cards[index] = record;
     } else {
         cards.unshift(record);
+    }
+    if (record.folderId !== currentFolderId) {
+        currentFolderId = record.folderId;
+        persistFolders().catch(error => console.warn('[card-deck] save folders failed', error));
     }
 
     try {
@@ -1626,6 +1839,7 @@ async function importCardFile(file) {
             text: card.text,
             images: image ? [image] : [],
             activeImage: 0,
+            folderId: currentFolderId,
             firstMessage: card.firstMessage || '',
             entrance: { mode: ENTRANCE_MODES.NATURAL, custom: '' },
             createdAt: now,
