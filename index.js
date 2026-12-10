@@ -1,55 +1,62 @@
 /**
- * Image Deck — 图片库
+ * Card Deck — 角色卡小库
  *
- * A local image library for TauriTavern (and SillyTavern):
- * folders, many images, thumbnails, windowed rendering, and one image
- * riding along with your next chat message.
+ * A small local character-card shelf for TauriTavern (and SillyTavern):
+ * write a card with a small gallery of images, then bring the character
+ * into the current scene. The card is injected into the model context
+ * invisibly, and the AI narrates the story and the character's entrance.
  */
 
-const NS = 'image-deck';
-const LS_PREFIX = 'imgdeck.';
-const PANEL_ID = 'imgdeck-root';
-const DEFAULT_FOLDER_ID = 'default';
-const PAGE_SIZE = 60;
-const THUMB_EDGE = 320;
-const THUMB_QUALITY = 0.76;
-const UPLOAD_MAX_EDGE = 1600;
-const UPLOAD_MAX_BYTES = 4 * 1024 * 1024;
-const THUMB_CONCURRENCY = 2;
-const STRIP_COLUMNS = 10;
-const STRIP_CELL_MIN = 64;
-const STRIP_CELL_MAX = 160;
-const STRIP_CELL_DEFAULT = 110;
-const GRID_MIN = 1;
-const GRID_MAX = 6;
+import {
+    DEFAULT_SETTINGS,
+    ENTRANCE_MODES,
+    buildCastBlock,
+    buildCastEntranceInstruction,
+    buildEntranceInstruction,
+    extFromMime,
+    extractPngCard,
+    normalizeTavernCard,
+    previewText,
+} from './lib.js';
+
+const NS = 'card-deck';
+const LS_PREFIX = 'carddeck.';
+const KEY_CHARACTER = 'card-deck.character';
+const KEY_ENTRANCE = 'card-deck.entrance';
+const POSITION_IN_CHAT = 1;
+const CHARACTER_DEPTH = 4;
+const ENTRANCE_DEPTH = 0;
+const ROLE_SYSTEM = 0;
+const MAX_IMAGE_EDGE = 1024;
+const IMAGE_QUALITY = 0.86;
+const MAX_ORIGINAL_BYTES = 2.5 * 1024 * 1024;
+const PANEL_ID = 'ttcd-root';
 
 let ctx = null;
 let store = null;
-let library = { folders: [], images: [], currentFolderId: DEFAULT_FOLDER_ID };
-let folderEditing = false;
-let armedIds = [];
-let liftedId = null;
+let cards = [];
+let settings = { ...DEFAULT_SETTINGS };
+let activeCardIds = [];
+let selecting = false;
+const selectedIds = new Set();
+let editing = null;
+let searchQuery = '';
+let generating = false;
 let els = {};
 let toastTimer = null;
 let imageSalt = 0;
+let entering = false;
 
-let visibleCount = 0;
-let gridObserver = null;
-let persistTimer = null;
-
-const thumbUrlCache = new Map();
-const originalUrlCache = new Map();
+const imageUrlCache = new Map();
+const pendingUrls = new Map();
 const uploadCache = new Map();
-const thumbQueue = [];
-const thumbQueued = new Set();
-let thumbActive = 0;
 
 /* ------------------------------------------------------------------ *
  * Boot
  * ------------------------------------------------------------------ */
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-    boot().catch(error => console.error('[image-deck] failed to start', error));
+    boot().catch(error => console.error('[card-deck] failed to start', error));
 }
 
 async function boot() {
@@ -59,16 +66,22 @@ async function boot() {
             await ready;
         }
     } catch (error) {
-        console.warn('[image-deck] host ready rejected', error);
+        console.warn('[card-deck] host ready rejected', error);
     }
 
     ctx = await waitFor(() => window.SillyTavern?.getContext?.(), 15000, 100);
+    if (!ctx) {
+        console.warn('[card-deck] SillyTavern context is not available');
+    }
+
     store = window.__TAURITAVERN__?.api?.extension?.store ?? null;
-    await loadLibrary();
+    await loadState();
     buildPanel();
-    mountFloatingButton();
+    mountEntryPoints();
+    mountSettingsPanel();
     bindChatEvents();
-    syncArmed();
+
+    window.setTimeout(syncActiveCast, 400);
 }
 
 function waitFor(getter, timeout = 15000, step = 100) {
@@ -93,8 +106,25 @@ function waitFor(getter, timeout = 15000, step = 100) {
     });
 }
 
+function whenElement(selector, callback, tries = 120) {
+    const element = document.querySelector(selector);
+    if (element) {
+        try {
+            callback(element);
+        } catch (error) {
+            console.error(`[card-deck] mount failed for ${selector}`, error);
+        }
+        return;
+    }
+    if (tries <= 0) {
+        console.warn(`[card-deck] element not found: ${selector}`);
+        return;
+    }
+    window.setTimeout(() => whenElement(selector, callback, tries - 1), 100);
+}
+
 /* ------------------------------------------------------------------ *
- * Storage
+ * Persistence
  * ------------------------------------------------------------------ */
 
 function lsGet(key, fallback = null) {
@@ -110,7 +140,7 @@ function lsSet(key, value) {
     try {
         window.localStorage.setItem(LS_PREFIX + key, JSON.stringify(value));
     } catch (error) {
-        console.warn('[image-deck] localStorage write failed', error);
+        console.warn('[card-deck] localStorage write failed', error);
     }
 }
 
@@ -122,7 +152,7 @@ async function storeGet(key) {
         const result = await store.tryGetJson({ namespace: NS, key });
         return result?.found ? result.value : null;
     } catch (error) {
-        console.warn(`[image-deck] store read failed: ${key}`, error);
+        console.warn(`[card-deck] store read failed: ${key}`, error);
         return null;
     }
 }
@@ -135,116 +165,89 @@ async function storeSet(key, value) {
     await store.setJson({ namespace: NS, key, value });
 }
 
-async function loadLibrary() {
-    const raw = await storeGet('library');
-    library = normalizeLibrary(raw);
-    if (raw === null) {
-        await persistLibrary();
+async function loadState() {
+    const savedCards = await storeGet('cards');
+    if (Array.isArray(savedCards)) {
+        cards = savedCards.filter(isCardRecord).map(normalizeRecord);
+    }
+    const savedSettings = await storeGet('settings');
+    if (savedSettings && typeof savedSettings === 'object' && !Array.isArray(savedSettings)) {
+        settings = { ...DEFAULT_SETTINGS, ...savedSettings };
     }
 }
 
-function normalizeLibrary(raw) {
-    const folders = [];
-    const seenFolders = new Set();
-    if (raw && Array.isArray(raw.folders)) {
-        for (const folder of raw.folders) {
-            if (!folder || typeof folder !== 'object') {
-                continue;
-            }
-            const id = typeof folder.id === 'string' && folder.id ? folder.id : makeId();
-            if (seenFolders.has(id)) {
-                continue;
-            }
-            seenFolders.add(id);
-            const name = typeof folder.name === 'string' && folder.name.trim()
-                ? folder.name.trim().slice(0, 48)
-                : '未命名文件夹';
-            folders.push({ id, name });
-        }
+function isCardRecord(value) {
+    return Boolean(value) && typeof value === 'object'
+        && typeof value.id === 'string'
+        && typeof value.name === 'string';
+}
+
+function normalizeRecord(value) {
+    const now = Date.now();
+    const entrance = value.entrance && typeof value.entrance === 'object' ? value.entrance : {};
+
+    let rawImages = [];
+    if (Array.isArray(value.images)) {
+        rawImages = value.images;
+    } else if (value.image && typeof value.image === 'object') {
+        rawImages = [value.image];
     }
-    if (!folders.length) {
-        folders.push({ id: DEFAULT_FOLDER_ID, name: '默认' });
+    const images = rawImages
+        .filter(image => image && typeof image === 'object'
+            && (typeof image.key === 'string' || typeof image.dataUrl === 'string'))
+        .map(image => ({
+            key: typeof image.key === 'string' ? image.key : null,
+            dataUrl: typeof image.dataUrl === 'string' ? image.dataUrl : null,
+            mime: typeof image.mime === 'string' ? image.mime : 'image/png',
+        }));
+
+    let activeImage = Number(value.activeImage);
+    if (!Number.isFinite(activeImage) || activeImage < 0 || activeImage >= images.length) {
+        activeImage = 0;
     }
 
-    const images = [];
-    if (raw && Array.isArray(raw.images)) {
-        const seenImages = new Set();
-        for (const image of raw.images) {
-            if (!image || typeof image !== 'object' || typeof image.id !== 'string' || seenImages.has(image.id)) {
-                continue;
-            }
-            if (typeof image.key !== 'string' && typeof image.dataUrl !== 'string') {
-                continue;
-            }
-            seenImages.add(image.id);
-            const folderId = folders.some(folder => folder.id === image.folderId)
-                ? image.folderId
-                : DEFAULT_FOLDER_ID;
-            images.push({
-                id: image.id,
-                folderId,
-                key: typeof image.key === 'string' ? image.key : null,
-                dataUrl: typeof image.dataUrl === 'string' ? image.dataUrl : null,
-                thumbKey: typeof image.thumbKey === 'string' ? image.thumbKey : null,
-                thumbDataUrl: typeof image.thumbDataUrl === 'string' ? image.thumbDataUrl : null,
-                thumbFailed: Boolean(image.thumbFailed),
-                mime: typeof image.mime === 'string' ? image.mime : 'image/png',
-                name: typeof image.name === 'string' && image.name.trim()
-                    ? image.name.trim().slice(0, 80)
-                    : '图片',
-                createdAt: Number(image.createdAt) || Date.now(),
-            });
-        }
-    }
-
-    const current = raw?.currentFolderId;
-    const layout = raw?.layout === 'grid' ? 'grid' : 'ten';
-    const stripCell = Math.min(STRIP_CELL_MAX, Math.max(STRIP_CELL_MIN, Math.round(Number(raw?.stripCell) || STRIP_CELL_DEFAULT)));
-    const gridColumns = Math.min(GRID_MAX, Math.max(GRID_MIN, Math.round(Number(raw?.gridColumns) || 2)));
     return {
-        folders,
+        id: value.id,
+        name: value.name,
+        text: typeof value.text === 'string' ? value.text : '',
         images,
-        currentFolderId: folders.some(folder => folder.id === current) ? current : folders[0].id,
-        layout,
-        stripCell,
-        gridColumns,
+        activeImage,
+        firstMessage: typeof value.firstMessage === 'string' ? value.firstMessage : '',
+        entrance: {
+            mode: Object.values(ENTRANCE_MODES).includes(entrance.mode) ? entrance.mode : ENTRANCE_MODES.NATURAL,
+            custom: typeof entrance.custom === 'string' ? entrance.custom : '',
+        },
+        createdAt: Number(value.createdAt) || now,
+        updatedAt: Number(value.updatedAt) || Number(value.createdAt) || now,
     };
 }
 
-async function persistLibrary() {
-    await storeSet('library', library);
+async function persistCards() {
+    await storeSet('cards', cards);
 }
 
-function schedulePersist() {
-    if (persistTimer) {
-        return;
-    }
-    persistTimer = window.setTimeout(() => {
-        persistTimer = null;
-        persistLibrary().catch(error => console.warn('[image-deck] save failed', error));
-    }, 800);
+async function persistSettings() {
+    await storeSet('settings', settings);
 }
 
 /* ------------------------------------------------------------------ *
- * Armed image — lives in the chat metadata
+ * Chat metadata — which card is in the scene for this chat
  * ------------------------------------------------------------------ */
 
-function readArmedIds() {
+function readActiveIds() {
     try {
         const extension = ctx?.chatMetadata?.extensions?.[NS];
-        if (Array.isArray(extension?.armedImageIds)) {
-            return extension.armedImageIds.filter(id => typeof id === 'string');
+        let ids = extension?.activeCardIds;
+        if (!Array.isArray(ids)) {
+            ids = extension?.activeCardId ? [extension.activeCardId] : [];
         }
-        if (typeof extension?.armedImageId === 'string' && extension.armedImageId) {
-            return [extension.armedImageId];
-        }
-        return [];
+        return [...new Set(ids.filter(id => typeof id === 'string' && id))];
     } catch {
         return [];
     }
 }
 
-function writeArmedIds(ids) {
+function writeActiveIds(ids) {
     const metadata = ctx?.chatMetadata;
     if (!metadata) {
         return;
@@ -257,121 +260,260 @@ function writeArmedIds(ids) {
         : {};
     metadata.extensions[NS] = {
         ...current,
-        armedImageIds: Array.isArray(ids) ? ids : [],
-        armedImageId: null,
+        activeCardId: null,
+        activeCardIds: [...new Set(ids)].filter(Boolean),
     };
     try {
         (ctx.saveMetadataDebounced || ctx.saveMetadata)?.();
     } catch (error) {
-        console.warn('[image-deck] saving armed images failed', error);
+        console.warn('[card-deck] saving chat metadata failed', error);
     }
 }
 
-function isArmed(id) {
-    return armedIds.includes(id);
+function readPendingIds() {
+    try {
+        const extension = ctx?.chatMetadata?.extensions?.[NS];
+        const ids = extension?.pendingCardIds;
+        return Array.isArray(ids)
+            ? [...new Set(ids.filter(id => typeof id === 'string' && id))]
+            : [];
+    } catch {
+        return [];
+    }
 }
 
-function syncArmed() {
-    const known = new Set(library.images.map(image => image.id));
-    armedIds = readArmedIds().filter(id => known.has(id));
-    liftedId = null;
-    writeArmedIds(armedIds);
-    updateSelectionUI();
-}
-
-function addArmed(image) {
-    if (!ctx?.getCurrentChatId?.()) {
-        toast('先打开一个聊天，再选图片');
+function writePendingIds(ids) {
+    const metadata = ctx?.chatMetadata;
+    if (!metadata) {
         return;
     }
-    if (!isArmed(image.id)) {
-        armedIds.push(image.id);
+    if (!metadata.extensions || typeof metadata.extensions !== 'object') {
+        metadata.extensions = {};
     }
-    liftedId = null;
-    writeArmedIds(armedIds);
-    updateSelectionUI();
-    toast(`已加入待发（${armedIds.length} 张）`);
+    const current = metadata.extensions[NS] && typeof metadata.extensions[NS] === 'object'
+        ? metadata.extensions[NS]
+        : {};
+    metadata.extensions[NS] = {
+        ...current,
+        pendingCardIds: [...new Set(Array.isArray(ids) ? ids : [])].filter(Boolean),
+    };
+    try {
+        (ctx.saveMetadataDebounced || ctx.saveMetadata)?.();
+    } catch (error) {
+        console.warn('[card-deck] saving pending cast failed', error);
+    }
 }
 
-function clearArmed(silent = false) {
-    if (!armedIds.length) {
+function readArmedImages() {
+    try {
+        const extension = ctx?.chatMetadata?.extensions?.[NS];
+        let list = extension?.armedImages;
+        if (!Array.isArray(list)) {
+            list = extension?.armedImage && typeof extension.armedImage === 'object'
+                ? [extension.armedImage]
+                : [];
+        }
+        return list.filter(item => item && typeof item.cardId === 'string');
+    } catch {
+        return [];
+    }
+}
+
+function writeArmedImages(list) {
+    const metadata = ctx?.chatMetadata;
+    if (!metadata) {
         return;
     }
-    armedIds = [];
-    writeArmedIds(armedIds);
-    updateSelectionUI();
+    if (!metadata.extensions || typeof metadata.extensions !== 'object') {
+        metadata.extensions = {};
+    }
+    const current = metadata.extensions[NS] && typeof metadata.extensions[NS] === 'object'
+        ? metadata.extensions[NS]
+        : {};
+    metadata.extensions[NS] = {
+        ...current,
+        armedImage: null,
+        armedImages: Array.isArray(list) ? list : [],
+    };
+    try {
+        (ctx.saveMetadataDebounced || ctx.saveMetadata)?.();
+    } catch (error) {
+        console.warn('[card-deck] saving armed images failed', error);
+    }
+}
+
+function isArmedFor(cardId) {
+    return readArmedImages().some(item => item.cardId === cardId);
+}
+
+function armedEntry(card, image) {
+    const index = card.images.findIndex(item => item === image);
+    return {
+        cardId: card.id,
+        imageKey: image?.key || null,
+        imageIndex: index >= 0 ? index : Math.max(0, Number(card.activeImage) || 0),
+    };
+}
+
+function armImage(card, image, silent = false) {
+    if (!card || !image) {
+        return;
+    }
+    const next = readArmedImages().filter(item => item.cardId !== card.id);
+    next.push(armedEntry(card, image));
+    writeArmedImages(next);
+    renderList();
     if (!silent) {
-        toast('已取消全部待发');
+        toast('已开启：下一条消息会带上这张图');
     }
 }
 
-function toggleImageState(image) {
-    if (isArmed(image.id)) {
-        armedIds = armedIds.filter(id => id !== image.id);
-        writeArmedIds(armedIds);
-        updateSelectionUI();
-        toast(`已移出待发（还剩 ${armedIds.length} 张）`);
+function disarmImageFor(cardId, silent = false) {
+    const current = readArmedImages();
+    const next = current.filter(item => item.cardId !== cardId);
+    if (next.length === current.length) {
         return;
     }
-
-    if (liftedId === image.id) {
-        addArmed(image);
-        return;
+    writeArmedImages(next);
+    renderList();
+    if (els.imageStory && editing && editing.id === cardId) {
+        els.imageStory.checked = false;
     }
-
-    liftedId = image.id;
-    updateSelectionUI();
-    toast('已抽上来：再点一次加入待发');
+    if (!silent) {
+        toast('已关闭图片参与剧情');
+    }
 }
 
-function putBackImage(image) {
-    let changed = false;
-    if (isArmed(image.id)) {
-        armedIds = armedIds.filter(id => id !== image.id);
-        writeArmedIds(armedIds);
-        changed = true;
+function disarmAllArmed(silent = false) {
+    if (!readArmedImages().length) {
+        return;
     }
-    if (liftedId === image.id) {
-        liftedId = null;
-        changed = true;
+    writeArmedImages([]);
+    renderList();
+    if (els.imageStory) {
+        els.imageStory.checked = false;
     }
-    if (changed) {
-        updateSelectionUI();
-        toast('已放回去');
+    if (!silent) {
+        toast('已取消所有待发图片');
     }
+}
+
+function syncActiveCast() {
+    const ids = readActiveIds();
+    const valid = ids.filter(id => findCard(id));
+    if (valid.length !== ids.length) {
+        writeActiveIds(valid);
+    }
+    activeCardIds = valid;
+    applyCharacterPrompt(activeCast());
+    renderActiveBanner();
+    renderList();
+}
+
+function activeCast() {
+    return activeCardIds.map(findCard).filter(Boolean);
+}
+
+/* ------------------------------------------------------------------ *
+ * Invisible prompt injection
+ * ------------------------------------------------------------------ */
+
+function applyCharacterPrompt(cards) {
+    if (!ctx?.setExtensionPrompt) {
+        return;
+    }
+    const list = (Array.isArray(cards) ? cards : [cards]).filter(Boolean);
+    try {
+        ctx.setExtensionPrompt(
+            KEY_CHARACTER,
+            list.length ? buildCastBlock(list) : '',
+            list.length ? POSITION_IN_CHAT : -1,
+            list.length ? CHARACTER_DEPTH : 0,
+            false,
+            ROLE_SYSTEM,
+        );
+    } catch (error) {
+        console.warn('[card-deck] injecting character prompt failed', error);
+    }
+}
+
+function clearEntrancePrompt() {
+    try {
+        ctx?.setExtensionPrompt?.(KEY_ENTRANCE, '', -1, 0, false, ROLE_SYSTEM);
+    } catch (error) {
+        console.warn('[card-deck] clearing entrance prompt failed', error);
+    }
+}
+
+function readPlayerInput() {
+    const textarea = document.getElementById('send_textarea');
+    return String(textarea?.value || '').trim();
+}
+
+function generateEntrance(cards, playerInput = '') {
+    const list = (Array.isArray(cards) ? cards : [cards]).filter(Boolean);
+    if (!list.length) {
+        return;
+    }
+    if (generating) {
+        toast('正在生成，稍等一下');
+        return;
+    }
+    if (!ctx?.generate) {
+        toast('当前环境不能生成回复');
+        return;
+    }
+
+    const mode = list[0]?.entrance?.mode || ENTRANCE_MODES.NATURAL;
+    let direction = playerInput;
+    if (mode === ENTRANCE_MODES.INPUT && !direction) {
+        direction = readPlayerInput();
+    }
+    if (mode === ENTRANCE_MODES.INPUT && !direction) {
+        toast('输入框空着：先写一句想让 ta 怎么出场');
+        return;
+    }
+
+    generating = true;
+    const instruction = buildCastEntranceInstruction(list, mode, list[0]?.entrance?.custom, direction);
+    try {
+        ctx.setExtensionPrompt?.(
+            KEY_ENTRANCE,
+            instruction,
+            POSITION_IN_CHAT,
+            ENTRANCE_DEPTH,
+            false,
+            ROLE_SYSTEM,
+        );
+    } catch (error) {
+        console.warn('[card-deck] injecting entrance prompt failed', error);
+    }
+
+    Promise.resolve()
+        .then(() => ctx.generate('normal'))
+        .catch(error => {
+            console.error('[card-deck] entrance generation failed', error);
+            toast(`出场失败：${shortError(error)}`);
+        })
+        .finally(() => {
+            generating = false;
+            clearEntrancePrompt();
+        });
 }
 
 /* ------------------------------------------------------------------ *
  * Images
  * ------------------------------------------------------------------ */
 
-function makeId() {
-    if (window.crypto?.randomUUID) {
-        return window.crypto.randomUUID();
+function activeImageOf(card) {
+    if (!card?.images?.length) {
+        return null;
     }
-    return `i${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    const index = Math.min(Math.max(0, Number(card.activeImage) || 0), card.images.length - 1);
+    return card.images[index];
 }
 
-function nextKey() {
-    imageSalt += 1;
-    return `img_${Date.now().toString(36)}${imageSalt.toString(36)}`;
-}
-
-function imagesIn(folderId) {
-    return library.images
-        .filter(image => image.folderId === folderId)
-        .sort((a, b) => b.createdAt - a.createdAt);
-}
-
-function folderCounts() {
-    const counts = new Map();
-    for (const image of library.images) {
-        counts.set(image.folderId, (counts.get(image.folderId) || 0) + 1);
-    }
-    return counts;
-}
-
-async function imageBlob(image) {
+async function getImageBlob(image) {
     if (!image) {
         return null;
     }
@@ -383,44 +525,36 @@ async function imageBlob(image) {
             return null;
         }
     }
-    try {
-        return store ? await store.getBlob({ namespace: NS, key: image.key }) : null;
-    } catch (error) {
-        console.warn('[image-deck] blob read failed', error);
-        return null;
-    }
-}
-
-async function thumbUrlNow(image) {
-    if (!image) {
-        return '';
-    }
-    if (image.thumbDataUrl) {
-        return image.thumbDataUrl;
-    }
-    if (!image.thumbKey || !store) {
-        return '';
-    }
-    if (thumbUrlCache.has(image.thumbKey)) {
-        return thumbUrlCache.get(image.thumbKey);
-    }
-    try {
-        const blob = await store.getBlob({ namespace: NS, key: image.thumbKey });
-        if (!blob) {
-            return '';
+    if (image.key && store) {
+        try {
+            return await store.getBlob({ namespace: NS, key: image.key });
+        } catch (error) {
+            console.warn('[card-deck] blob read failed', error);
         }
-        const url = URL.createObjectURL(blob);
-        thumbUrlCache.set(image.thumbKey, url);
-        return url;
-    } catch (error) {
-        console.warn('[image-deck] thumb read failed', error);
-        return '';
     }
+    return null;
 }
 
-async function originalUrl(image) {
+function objectUrlForBlob(blob) {
+    if (!pendingUrls.has(blob)) {
+        pendingUrls.set(blob, URL.createObjectURL(blob));
+    }
+    return pendingUrls.get(blob);
+}
+
+function clearPendingUrls() {
+    for (const url of pendingUrls.values()) {
+        URL.revokeObjectURL(url);
+    }
+    pendingUrls.clear();
+}
+
+async function imageUrlFor(image) {
     if (!image) {
         return '';
+    }
+    if (image.blob) {
+        return objectUrlForBlob(image.blob);
     }
     if (image.dataUrl) {
         return image.dataUrl;
@@ -428,120 +562,46 @@ async function originalUrl(image) {
     if (!image.key) {
         return '';
     }
-    if (originalUrlCache.has(image.key)) {
-        return originalUrlCache.get(image.key);
+    if (imageUrlCache.has(image.key)) {
+        return imageUrlCache.get(image.key);
     }
-    const blob = await imageBlob(image);
+    const blob = await getImageBlob(image);
     if (!blob) {
         return '';
     }
     const url = URL.createObjectURL(blob);
-    originalUrlCache.set(image.key, url);
+    imageUrlCache.set(image.key, url);
     return url;
 }
 
-/* ------------------------------------------------------------------ *
- * Thumbnails — generated in the background, two at a time
- * ------------------------------------------------------------------ */
-
-function enqueueThumb(image) {
-    if (!image || image.thumbKey || image.thumbDataUrl || image.thumbFailed || thumbQueued.has(image.id)) {
-        return;
-    }
-    thumbQueued.add(image.id);
-    thumbQueue.push(image);
-    pumpThumbs();
+function imageUrl(card) {
+    return imageUrlFor(activeImageOf(card));
 }
 
-function pumpThumbs() {
-    while (thumbActive < THUMB_CONCURRENCY && thumbQueue.length) {
-        const image = thumbQueue.shift();
-        thumbActive += 1;
-        generateThumb(image)
-            .catch(error => console.warn('[image-deck] thumb failed', error))
-            .finally(() => {
-                thumbActive -= 1;
-                thumbQueued.delete(image.id);
-                pumpThumbs();
-            });
-    }
+function nextImageKey(id) {
+    imageSalt += 1;
+    return `img_${id}_${Date.now().toString(36)}${imageSalt.toString(36)}`;
 }
 
-async function generateThumb(image) {
-    const blob = await imageBlob(image);
-    if (!blob) {
-        return;
-    }
-    const thumb = await resizeBlob(blob, THUMB_EDGE, THUMB_QUALITY);
-    if (!thumb) {
-        image.thumbFailed = true;
-        schedulePersist();
-        await applyOriginalThumb(image);
-        return;
-    }
+async function saveImageBlob(id, blob) {
+    const mime = blob.type || 'image/png';
     if (store) {
-        const key = `thumb_${image.id}.webp`;
-        await store.setBlob({ namespace: NS, key, data: thumb });
-        image.thumbKey = key;
-        const url = URL.createObjectURL(thumb);
-        thumbUrlCache.set(key, url);
-    } else {
-        image.thumbDataUrl = await blobToDataUrl(thumb);
+        const key = `${nextImageKey(id)}.${extFromMime(mime)}`;
+        await store.setBlob({ namespace: NS, key, data: blob });
+        return { key, mime };
     }
-    applyThumbToTiles(image);
-    schedulePersist();
+    return { dataUrl: await blobToDataUrl(blob), mime };
 }
 
-async function applyOriginalThumb(image) {
-    const url = await originalUrl(image);
-    if (url) {
-        image.thumbDataUrl = null;
-        for (const img of document.querySelectorAll(`.imgdeck-tile[data-image-id="${cssEscape(image.id)}"] img`)) {
-            img.src = url;
-        }
-    }
-}
-
-function applyThumbToTiles(image) {
-    const url = image.thumbDataUrl
-        || (image.thumbKey ? thumbUrlCache.get(image.thumbKey) : '');
-    if (!url) {
+async function deleteImageBlob(image) {
+    if (!store || !image?.key) {
         return;
     }
-    for (const img of document.querySelectorAll(`.imgdeck-tile[data-image-id="${cssEscape(image.id)}"] img`)) {
-        img.src = url;
-    }
-}
-
-function cssEscape(value) {
-    if (window.CSS?.escape) {
-        return window.CSS.escape(value);
-    }
-    return String(value).replace(/["\\]/g, '\\$&');
-}
-
-async function resizeBlob(blob, maxEdge, quality) {
-    let bitmap = null;
     try {
-        try {
-            bitmap = await createImageBitmap(blob, { resizeWidth: maxEdge, resizeQuality: 'low' });
-        } catch {
-            bitmap = await createImageBitmap(blob);
-        }
-        const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
-        const width = Math.max(1, Math.round(bitmap.width * scale));
-        const height = Math.max(1, Math.round(bitmap.height * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const context = canvas.getContext('2d');
-        context.drawImage(bitmap, 0, 0, width, height);
-        return await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', quality));
+        await store.deleteBlob({ namespace: NS, key: image.key });
+        imageUrlCache.delete(image.key);
     } catch (error) {
-        console.warn('[image-deck] resize failed', error);
-        return null;
-    } finally {
-        bitmap?.close?.();
+        console.warn('[card-deck] blob delete failed', error);
     }
 }
 
@@ -559,310 +619,400 @@ async function blobToBase64(blob) {
     return dataUrl.slice(dataUrl.indexOf(',') + 1);
 }
 
-function extFromMime(mime) {
-    const map = {
-        'image/png': 'png',
-        'image/jpeg': 'jpg',
-        'image/jpg': 'jpg',
-        'image/webp': 'webp',
-        'image/gif': 'gif',
-        'image/avif': 'avif',
-    };
-    return map[String(mime || '').toLowerCase()] || 'png';
+async function uploadImageFor(card, image) {
+    const cacheKey = image.key || '';
+    if (cacheKey && uploadCache.has(cacheKey)) {
+        return uploadCache.get(cacheKey);
+    }
+    const blob = await getImageBlob(image);
+    if (!blob) {
+        throw new Error('图片读取失败');
+    }
+    const response = await fetch('/api/images/upload', {
+        method: 'POST',
+        headers: ctx?.getRequestHeaders
+            ? ctx.getRequestHeaders()
+            : { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            image: await blobToBase64(blob),
+            format: extFromMime(blob.type),
+            ch_name: 'card-deck',
+            filename: `card_${card.id}`,
+        }),
+    });
+    if (!response.ok) {
+        throw new Error(`上传图片失败（HTTP ${response.status}）`);
+    }
+    const data = await response.json().catch(() => null);
+    if (!data?.path) {
+        throw new Error('上传图片失败（没有返回路径）');
+    }
+    if (cacheKey) {
+        uploadCache.set(cacheKey, data.path);
+    }
+    return data.path;
+}
+
+async function normalizeImage(file) {
+    if (!file) {
+        throw new Error('没有选择图片');
+    }
+    const type = file.type || '';
+    if (!type.startsWith('image/') && !/\.(png|jpe?g|webp|gif|avif)$/i.test(file.name || '')) {
+        throw new Error('不是图片文件');
+    }
+    if (type === 'image/gif' || (file.size <= MAX_ORIGINAL_BYTES
+        && (type === 'image/png' || type === 'image/webp' || type === 'image/jpeg'))) {
+        return file;
+    }
+
+    try {
+        const bitmap = await createImageBitmap(file);
+        const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(bitmap.width, bitmap.height));
+        const width = Math.max(1, Math.round(bitmap.width * scale));
+        const height = Math.max(1, Math.round(bitmap.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d');
+        context.drawImage(bitmap, 0, 0, width, height);
+        bitmap.close?.();
+        const blob = await new Promise(resolve => {
+            canvas.toBlob(resolve, 'image/webp', IMAGE_QUALITY);
+        });
+        if (blob && blob.size > 0 && blob.size < file.size) {
+            return blob;
+        }
+    } catch (error) {
+        console.warn('[card-deck] image resize failed', error);
+    }
+    return file;
 }
 
 /* ------------------------------------------------------------------ *
- * UI
+ * UI — panel
  * ------------------------------------------------------------------ */
 
 function buildPanel() {
     if (document.getElementById(PANEL_ID)) {
         return;
     }
+
     const root = document.createElement('div');
     root.id = PANEL_ID;
-    root.className = 'imgdeck-root';
+    root.className = 'ttcd-root';
     root.hidden = true;
+    root.dataset.view = 'list';
     root.innerHTML = `
-<div class="imgdeck-backdrop" data-act="close"></div>
-<section class="imgdeck-panel" role="dialog" aria-modal="true" aria-label="图片库">
-    <header class="imgdeck-head">
-        <div class="imgdeck-title"><i class="fa-solid fa-images"></i><span>图片库</span><em id="imgdeck-count"></em></div>
-        <div class="imgdeck-head-actions">
-            <button type="button" class="imgdeck-icon-btn" data-act="add-images" title="添加图片" aria-label="添加图片"><i class="fa-solid fa-plus"></i></button>
-            <button type="button" class="imgdeck-icon-btn" data-act="new-folder" title="新建文件夹" aria-label="新建文件夹"><i class="fa-solid fa-folder-plus"></i></button>
-            <button type="button" class="imgdeck-icon-btn" data-act="toggle-folder-edit" title="管理文件夹" aria-label="管理文件夹"><i class="fa-solid fa-pen"></i></button>
-            <button type="button" class="imgdeck-icon-btn" data-act="close" title="关闭" aria-label="关闭"><i class="fa-solid fa-xmark"></i></button>
+<div class="ttcd-backdrop" data-act="close"></div>
+<section class="ttcd-panel" role="dialog" aria-modal="true" aria-labelledby="ttcd-title">
+    <header class="ttcd-head">
+        <div class="ttcd-title" id="ttcd-title"><i class="fa-solid fa-id-card"></i><span>角色卡小库</span><em id="ttcd-count"></em></div>
+        <div class="ttcd-head-actions">
+            <button type="button" class="ttcd-icon-btn" data-act="new" title="新建角色卡" aria-label="新建角色卡"><i class="fa-solid fa-plus"></i></button>
+            <button type="button" class="ttcd-icon-btn" data-act="import" title="导入角色卡（PNG / JSON）" aria-label="导入角色卡"><i class="fa-solid fa-file-import"></i></button>
+            <button type="button" class="ttcd-icon-btn" data-act="toggle-select" id="ttcd-select-btn" title="多选角色，一次性上场" aria-label="多选角色"><i class="fa-solid fa-check-double"></i></button>
+            <button type="button" class="ttcd-icon-btn" data-act="close" title="关闭" aria-label="关闭"><i class="fa-solid fa-xmark"></i></button>
         </div>
     </header>
 
-    <div class="imgdeck-folder-bar">
-        <div class="imgdeck-folders" id="imgdeck-folders"></div>
-        <div class="imgdeck-zoom">
-            <button type="button" class="imgdeck-zoom-btn" data-act="toggle-layout" id="imgdeck-layout-btn" title="切换 10 列 / 大图网格" aria-label="切换布局"><i class="fa-solid fa-grip"></i></button>
-            <span class="imgdeck-zoom-controls" id="imgdeck-zoom-controls">
-                <button type="button" class="imgdeck-zoom-btn" data-act="zoom-out" title="缩小缩略图" aria-label="缩小缩略图">−</button>
-                <span class="imgdeck-zoom-label" id="imgdeck-zoom-label">10列</span>
-                <button type="button" class="imgdeck-zoom-btn" data-act="zoom-in" title="放大缩略图" aria-label="放大缩略图">+</button>
-            </span>
+    <div class="ttcd-active" id="ttcd-active" hidden>
+        <div class="ttcd-active-main"><i class="fa-solid fa-user-check"></i><span>在场：<b id="ttcd-active-name"></b></span></div>
+        <div class="ttcd-active-actions">
+            <button type="button" class="ttcd-btn ttcd-btn-small" data-act="reenter" title="让在场角色再出场一次"><i class="fa-solid fa-rotate-right"></i><span>再出场</span></button>
+            <button type="button" class="ttcd-btn ttcd-btn-small ttcd-btn-ghost" data-act="remove-active" title="撤下全部在场角色"><i class="fa-solid fa-xmark"></i><span>撤下</span></button>
         </div>
     </div>
 
-    <div class="imgdeck-armed" id="imgdeck-armed" hidden>
-        <span><i class="fa-solid fa-image"></i> <b id="imgdeck-armed-text">下一条消息会带上这张图</b></span>
-        <button type="button" class="imgdeck-btn imgdeck-btn-ghost" data-act="unarm">取消</button>
+    <div class="ttcd-pending" id="ttcd-pending" hidden>
+        <div class="ttcd-pending-main"><i class="fa-solid fa-hourglass-half"></i><span>待发：<b id="ttcd-pending-name"></b> <em>（发下一条消息时注入）</em></span></div>
+        <button type="button" class="ttcd-btn ttcd-btn-small ttcd-btn-ghost" data-act="pending-clear" title="取消待发角色"><i class="fa-solid fa-xmark"></i><span>取消</span></button>
     </div>
 
-    <div class="imgdeck-grid" id="imgdeck-grid"></div>
-
-    <div class="imgdeck-empty" id="imgdeck-empty" hidden>
-        <i class="fa-solid fa-images"></i>
-        <p>这个文件夹还没有图片</p>
-        <small>点右上角「+」添加图片，一次可以选多张。</small>
+    <div class="ttcd-view ttcd-view-list" data-view="list">
+        <div class="ttcd-toolbar">
+            <input id="ttcd-search" class="ttcd-input" type="search" placeholder="搜名字或设定…" autocomplete="off">
+        </div>
+        <div class="ttcd-list" id="ttcd-list"></div>
+        <div class="ttcd-placeholder" id="ttcd-empty" hidden>
+            <i class="fa-solid fa-id-card"></i>
+            <p>还没有角色卡</p>
+            <small>点右上角「+」写一张，或导入现成的 PNG / JSON 角色卡。</small>
+        </div>
+        <div class="ttcd-placeholder" id="ttcd-nomatch" hidden>
+            <i class="fa-solid fa-magnifying-glass"></i>
+            <p>没有匹配的角色卡</p>
+        </div>
     </div>
 
-    <div class="imgdeck-toast" id="imgdeck-toast" role="status" hidden></div>
-    <input type="file" id="imgdeck-file-input" accept="image/*" multiple hidden>
+    <form class="ttcd-view ttcd-view-editor" data-view="editor" id="ttcd-editor" autocomplete="off">
+        <div class="ttcd-editor-body">
+            <label class="ttcd-field">
+                <span>名字</span>
+                <input id="ttcd-name" class="ttcd-input" maxlength="80" placeholder="角色名字">
+            </label>
+            <label class="ttcd-field">
+                <span>设定 / 角色卡正文</span>
+                <textarea id="ttcd-text" class="ttcd-input ttcd-textarea" rows="7" placeholder="随便写：性格、外貌、说话方式、背景故事……这段只会注入给 AI，不会出现在聊天里"></textarea>
+            </label>
+            <label class="ttcd-field">
+                <span>出场方式</span>
+                <select id="ttcd-entrance" class="ttcd-input ttcd-select">
+                    <option value="natural">自然出场（动作 / 环境带出）</option>
+                    <option value="input">按玩家输入框</option>
+                    <option value="first">按卡里的开场白</option>
+                    <option value="narration">先旁白，再开口</option>
+                    <option value="custom">自定义出场提示</option>
+                </select>
+            </label>
+            <label class="ttcd-field" id="ttcd-input-field" hidden>
+                <span>按玩家输入框</span>
+                <small class="ttcd-note">上场时会读输入框里你现在写的那句，作为出场依据；那句话不会自动发出去。</small>
+            </label>
+            <label class="ttcd-field" id="ttcd-custom-field" hidden>
+                <span>自定义出场提示</span>
+                <textarea id="ttcd-custom" class="ttcd-input" rows="3" placeholder="例：让 {name} 从雨里推门进来，先不说话，只看着用户。"></textarea>
+            </label>
+            <div class="ttcd-image-field">
+                <div class="ttcd-gallery" id="ttcd-gallery"></div>
+                <div class="ttcd-image-actions">
+                    <button type="button" class="ttcd-btn" data-act="pick-images"><i class="fa-solid fa-images"></i><span>加图片</span></button>
+                    <span class="ttcd-gallery-count" id="ttcd-gallery-count"></span>
+                </div>
+                <label class="checkbox_label ttcd-story-toggle">
+                    <input type="checkbox" id="ttcd-image-story">
+                    <span>图片参与剧情（保存后，下一条消息自动带图）</span>
+                </label>
+            </div>
+            <p class="ttcd-note">可以放多张图，点缩略图切换当前图；列表里也能直接「换图」。上场后角色卡只注入给 AI，不会作为消息出现在聊天里；图片只在本地面板用，不发给模型。</p>
+        </div>
+        <footer class="ttcd-editor-foot">
+            <button type="button" class="ttcd-btn ttcd-btn-danger" data-act="delete" id="ttcd-delete"><i class="fa-solid fa-trash-can"></i><span>删除</span></button>
+            <span class="ttcd-spacer"></span>
+            <button type="button" class="ttcd-btn ttcd-btn-ghost" data-act="cancel">取消</button>
+            <button type="submit" class="ttcd-btn ttcd-btn-primary">保存</button>
+        </footer>
+    </form>
+
+    <div class="ttcd-select-bar" id="ttcd-select-bar" hidden>
+        <span>已选 <b id="ttcd-selected-count">0</b> 个</span>
+        <button type="button" class="ttcd-btn ttcd-btn-small" data-act="select-bring"><i class="fa-solid fa-hourglass-half"></i><span>待发</span></button>
+        <button type="button" class="ttcd-btn ttcd-btn-small ttcd-btn-primary" data-act="select-bring-image"><i class="fa-solid fa-images"></i><span>带图待发</span></button>
+        <button type="button" class="ttcd-btn ttcd-btn-small ttcd-btn-ghost" data-act="select-clear">取消</button>
+    </div>
+
+    <div class="ttcd-toast" id="ttcd-toast" role="status" hidden></div>
+    <input type="file" id="ttcd-file-images" accept="image/*" multiple hidden>
+    <input type="file" id="ttcd-file-import" accept=".png,.json,image/png,application/json" hidden>
 </section>`;
+
     document.body.appendChild(root);
 
     els = {
         root,
-        folders: root.querySelector('#imgdeck-folders'),
-        zoomLabel: root.querySelector('#imgdeck-zoom-label'),
-        zoomIn: root.querySelector('[data-act="zoom-in"]'),
-        zoomOut: root.querySelector('[data-act="zoom-out"]'),
-        zoomControls: root.querySelector('#imgdeck-zoom-controls'),
-        layoutBtn: root.querySelector('#imgdeck-layout-btn'),
-        grid: root.querySelector('#imgdeck-grid'),
-        empty: root.querySelector('#imgdeck-empty'),
-        armed: root.querySelector('#imgdeck-armed'),
-        armedText: root.querySelector('#imgdeck-armed-text'),
-        count: root.querySelector('#imgdeck-count'),
-        toast: root.querySelector('#imgdeck-toast'),
-        fileInput: root.querySelector('#imgdeck-file-input'),
+        list: root.querySelector('#ttcd-list'),
+        empty: root.querySelector('#ttcd-empty'),
+        nomatch: root.querySelector('#ttcd-nomatch'),
+        search: root.querySelector('#ttcd-search'),
+        count: root.querySelector('#ttcd-count'),
+        active: root.querySelector('#ttcd-active'),
+        activeName: root.querySelector('#ttcd-active-name'),
+        pending: root.querySelector('#ttcd-pending'),
+        pendingName: root.querySelector('#ttcd-pending-name'),
+        selectBar: root.querySelector('#ttcd-select-bar'),
+        selectedCount: root.querySelector('#ttcd-selected-count'),
+        selectBtn: root.querySelector('#ttcd-select-btn'),
+        editor: root.querySelector('#ttcd-editor'),
+        name: root.querySelector('#ttcd-name'),
+        text: root.querySelector('#ttcd-text'),
+        entrance: root.querySelector('#ttcd-entrance'),
+        inputField: root.querySelector('#ttcd-input-field'),
+        customField: root.querySelector('#ttcd-custom-field'),
+        custom: root.querySelector('#ttcd-custom'),
+        gallery: root.querySelector('#ttcd-gallery'),
+        galleryCount: root.querySelector('#ttcd-gallery-count'),
+        imageStory: root.querySelector('#ttcd-image-story'),
+        delete: root.querySelector('#ttcd-delete'),
+        toast: root.querySelector('#ttcd-toast'),
+        fileImages: root.querySelector('#ttcd-file-images'),
+        fileImport: root.querySelector('#ttcd-file-import'),
     };
 
-    els.sentinel = document.createElement('div');
-    els.sentinel.className = 'imgdeck-more';
-    els.sentinel.hidden = true;
-    els.sentinel.addEventListener('click', loadMoreTiles);
-
-    root.addEventListener('click', onPanelClick);
-    els.grid.addEventListener('touchstart', onGridTouchStart, { passive: true });
-    els.grid.addEventListener('touchmove', onGridTouchMove, { passive: false });
-    els.grid.addEventListener('touchend', onGridTouchEnd);
-    els.grid.addEventListener('touchcancel', onGridTouchEnd);
-    els.fileInput.addEventListener('change', onFilesPicked);
-    document.addEventListener('keydown', event => {
-        if (event.key === 'Escape' && els.root && !els.root.hidden) {
-            closePanel();
-        }
-    });
-
-    let resizeTimer = null;
-    window.addEventListener('resize', () => {
-        window.clearTimeout(resizeTimer);
-        resizeTimer = window.setTimeout(applyZoom, 150);
-    });
+    bindPanelEvents();
 }
 
-function onPanelClick(event) {
-    if (Date.now() < pinchBlockClickUntil) {
-        return;
-    }
-    const actionEl = event.target.closest('[data-act]');
-    if (actionEl) {
+function bindPanelEvents() {
+    els.root.addEventListener('click', event => {
+        const actionEl = event.target.closest('[data-act]');
+        if (!actionEl) {
+            const row = event.target.closest('.ttcd-card');
+            if (row) {
+                const card = findCard(row.dataset.id);
+                if (card) {
+                    if (selecting) {
+                        toggleSelected(card.id);
+                    } else {
+                        openEditor(card);
+                    }
+                }
+            }
+            return;
+        }
+
         const action = actionEl.dataset.act;
         if (action === 'close') {
             closePanel();
-        } else if (action === 'add-images') {
-            els.fileInput.click();
-        } else if (action === 'new-folder') {
-            createFolder();
-        } else if (action === 'toggle-folder-edit') {
-            folderEditing = !folderEditing;
-            renderFolders();
-        } else if (action === 'unarm') {
-            clearArmed();
-        } else if (action === 'zoom-in') {
-            adjustSize(1);
-        } else if (action === 'zoom-out') {
-            adjustSize(-1);
-        } else if (action === 'toggle-layout') {
-            toggleLayout();
-        } else if (action === 'delete-image') {
-            const image = library.images.find(item => item.id === actionEl.dataset.id);
-            if (image) {
-                if (isArmed(image.id) || liftedId === image.id) {
-                    putBackImage(image);
-                } else {
-                    deleteImageConfirmed(image);
-                }
+        } else if (action === 'new') {
+            openEditor(null);
+        } else if (action === 'import') {
+            els.fileImport.click();
+        } else if (action === 'toggle-select') {
+            toggleSelectMode();
+        } else if (action === 'pick-images') {
+            els.fileImages.click();
+        } else if (action === 'set-image') {
+            setEditorImage(Number(actionEl.dataset.index));
+        } else if (action === 'remove-image') {
+            removeEditorImage(Number(actionEl.dataset.index));
+        } else if (action === 'cancel') {
+            showList();
+        } else if (action === 'delete') {
+            deleteEditing();
+        } else if (action === 'bring-in') {
+            const row = actionEl.closest('.ttcd-card');
+            const card = row ? findCard(row.dataset.id) : null;
+            if (card) {
+                bringIn(card);
             }
-        } else if (action === 'delete-folder') {
-            const folderId = actionEl.dataset.id;
-            const folder = library.folders.find(item => item.id === folderId);
-            if (folder) {
-                deleteFolderConfirmed(folder);
+        } else if (action === 'cycle-image') {
+            const row = actionEl.closest('.ttcd-card');
+            const card = row ? findCard(row.dataset.id) : null;
+            if (card) {
+                cycleCardImage(card);
             }
-        }
-        return;
-    }
-
-    const folderChip = event.target.closest('.imgdeck-folder');
-    if (folderChip) {
-        const folder = library.folders.find(item => item.id === folderChip.dataset.folderId);
-        if (folder) {
-            if (folderEditing) {
-                renameFolder(folder);
-            } else {
-                selectFolder(folder.id);
+        } else if (action === 'reenter') {
+            const cast = activeCast();
+            if (cast.length) {
+                generateEntrance(cast);
             }
+        } else if (action === 'reenter-card') {
+            const row = actionEl.closest('.ttcd-card');
+            const card = row ? findCard(row.dataset.id) : null;
+            if (card) {
+                generateEntrance([card]);
+            }
+        } else if (action === 'unqueue-card') {
+            const row = actionEl.closest('.ttcd-card');
+            if (row) {
+                removePendingCard(row.dataset.id);
+            }
+        } else if (action === 'pending-clear') {
+            clearPending();
+        } else if (action === 'remove-active') {
+            removeActiveCard();
+        } else if (action === 'select-bring') {
+            queueCast(selectedCards(), false);
+        } else if (action === 'select-bring-image') {
+            queueCast(selectedCards(), true);
+        } else if (action === 'select-clear') {
+            toggleSelectMode(false);
         }
-        return;
-    }
+    });
 
-    const tile = event.target.closest('.imgdeck-tile');
-    if (tile) {
-        const image = library.images.find(item => item.id === tile.dataset.imageId);
-        if (image) {
-            toggleImageState(image);
-        }
-    }
-}
-
-function setGridColumns(value, persist = true) {
-    const columns = Math.min(GRID_MAX, Math.max(GRID_MIN, Math.round(Number(value) || GRID_MIN)));
-    if (library.gridColumns === columns) {
-        return;
-    }
-    library.gridColumns = columns;
-    if (persist) {
-        schedulePersist();
-    }
-    applyZoom();
-}
-
-function setStripCell(value, persist = true) {
-    const cell = Math.min(STRIP_CELL_MAX, Math.max(STRIP_CELL_MIN, Math.round(Number(value) || STRIP_CELL_DEFAULT)));
-    if (library.stripCell === cell) {
-        return;
-    }
-    library.stripCell = cell;
-    if (persist) {
-        schedulePersist();
-    }
-    applyZoom();
-}
-
-function adjustSize(delta) {
-    if (library.layout === 'grid') {
-        setGridColumns(library.gridColumns + Number(delta));
-        toast(`每排 ${library.gridColumns} 个`);
-    } else {
-        setStripCell(library.stripCell + Number(delta) * 12);
-        toast(`缩略图 ${library.stripCell}px`);
-    }
-}
-
-function toggleLayout() {
-    library.layout = library.layout === 'grid' ? 'ten' : 'grid';
-    schedulePersist();
-    applyZoom();
-    toast(library.layout === 'ten' ? '已切换：横排拖动视图' : '已切换：大图网格');
-}
-
-function applyZoom() {
-    if (!els.grid) {
-        return;
-    }
-    const ten = library.layout !== 'grid';
-    els.root.classList.toggle('is-ten', ten);
-    els.grid.classList.toggle('is-ten', ten);
-
-    if (ten) {
-        els.grid.style.gridTemplateColumns = `repeat(${STRIP_COLUMNS}, ${library.stripCell}px)`;
-        els.grid.style.overflowX = 'auto';
-        els.grid.style.touchAction = 'pan-x pan-y';
-        if (els.zoomLabel) {
-            els.zoomLabel.textContent = `${library.stripCell}px`;
-        }
-        if (els.zoomIn) {
-            els.zoomIn.disabled = library.stripCell >= STRIP_CELL_MAX;
-        }
-        if (els.zoomOut) {
-            els.zoomOut.disabled = library.stripCell <= STRIP_CELL_MIN;
-        }
-        if (els.layoutBtn) {
-            els.layoutBtn.title = '切换到大图网格';
-            els.layoutBtn.innerHTML = '<i class="fa-solid fa-table-cells"></i>';
-        }
-        return;
-    }
-
-    els.grid.style.gridTemplateColumns = `repeat(${library.gridColumns}, minmax(0, 1fr))`;
-    els.grid.style.overflowX = 'hidden';
-    els.grid.style.touchAction = 'pan-y';
-    if (els.zoomLabel) {
-        els.zoomLabel.textContent = `${library.gridColumns}列`;
-    }
-    if (els.zoomIn) {
-        els.zoomIn.disabled = library.gridColumns >= GRID_MAX;
-    }
-    if (els.zoomOut) {
-        els.zoomOut.disabled = library.gridColumns <= GRID_MIN;
-    }
-    if (els.layoutBtn) {
-        els.layoutBtn.title = '切换到横排拖动视图';
-        els.layoutBtn.innerHTML = '<i class="fa-solid fa-grip"></i>';
-    }
-}
-
-/* pinch to change the tile size / column count */
-let pinchState = null;
-let pinchBlockClickUntil = 0;
-
-function touchDistance(a, b) {
-    return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
-}
-
-function onGridTouchStart(event) {
-    if (event.touches.length !== 2) {
-        return;
-    }
-    pinchState = {
-        distance: touchDistance(event.touches[0], event.touches[1]),
-        stripCell: library.stripCell,
-        gridColumns: library.gridColumns,
-    };
-    pinchBlockClickUntil = Date.now() + 400;
-}
-
-function onGridTouchMove(event) {
-    if (!pinchState || event.touches.length !== 2) {
-        return;
-    }
-    if (event.cancelable) {
+    els.editor.addEventListener('submit', event => {
         event.preventDefault();
-    }
-    const distance = touchDistance(event.touches[0], event.touches[1]);
-    const ratio = distance / pinchState.distance;
-    if (library.layout === 'grid') {
-        setGridColumns(Math.round(pinchState.gridColumns / ratio), false);
-    } else {
-        setStripCell(Math.round(pinchState.stripCell * ratio), false);
-    }
-    pinchBlockClickUntil = Date.now() + 400;
+        saveEditor();
+    });
+
+    els.entrance.addEventListener('change', () => {
+        syncEntranceFields();
+    });
+
+    els.search.addEventListener('input', () => {
+        searchQuery = els.search.value.trim().toLowerCase();
+        renderList();
+    });
+
+    els.fileImages.addEventListener('change', async () => {
+        const files = Array.from(els.fileImages.files || []);
+        els.fileImages.value = '';
+        if (!files.length || !editing) {
+            return;
+        }
+        for (const file of files) {
+            try {
+                const blob = await normalizeImage(file);
+                editing.images.push({ blob, mime: blob.type || 'image/png', key: null, dataUrl: null });
+            } catch (error) {
+                toast(`图片读取失败：${shortError(error)}`);
+            }
+        }
+        if (editing.activeImage >= editing.images.length) {
+            editing.activeImage = Math.max(0, editing.images.length - 1);
+        }
+        renderGallery();
+    });
+
+    els.fileImport.addEventListener('change', async () => {
+        const file = els.fileImport.files?.[0];
+        els.fileImport.value = '';
+        if (file) {
+            await importCardFile(file);
+        }
+    });
+
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && els.root && !els.root.hidden) {
+            if (els.root.dataset.view === 'editor') {
+                showList();
+            } else {
+                closePanel();
+            }
+        }
+    });
 }
 
-function onGridTouchEnd(event) {
-    if (event.touches.length >= 2) {
+function syncEntranceFields() {
+    const mode = els.entrance.value;
+    els.customField.hidden = mode !== ENTRANCE_MODES.CUSTOM;
+    els.inputField.hidden = mode !== ENTRANCE_MODES.INPUT;
+}
+
+function selectedCards() {
+    return [...selectedIds].map(findCard).filter(Boolean);
+}
+
+function toggleSelectMode(force) {
+    selecting = typeof force === 'boolean' ? force : !selecting;
+    if (!selecting) {
+        selectedIds.clear();
+    }
+    if (els.selectBtn) {
+        els.selectBtn.classList.toggle('is-active', selecting);
+    }
+    if (selecting && els.root?.dataset.view === 'editor') {
+        showList();
         return;
     }
-    if (pinchState) {
-        pinchState = null;
-        schedulePersist();
+    renderList();
+}
+
+function toggleSelected(id) {
+    if (selectedIds.has(id)) {
+        selectedIds.delete(id);
+    } else {
+        selectedIds.add(id);
+    }
+    renderList();
+}
+
+function renderSelectBar() {
+    if (!els.selectBar) {
+        return;
+    }
+    els.selectBar.hidden = !selecting;
+    if (selecting && els.selectedCount) {
+        els.selectedCount.textContent = String(selectedIds.size);
     }
 }
 
@@ -872,10 +1022,17 @@ function openPanel() {
     }
     els.root.hidden = false;
     setFabVisible(false);
-    render();
+    selecting = false;
+    selectedIds.clear();
+    if (els.selectBtn) {
+        els.selectBtn.classList.remove('is-active');
+    }
+    els.search.value = '';
+    searchQuery = '';
+    showList();
+    els.list.scrollTop = 0;
     window.requestAnimationFrame(() => {
         els.root.classList.add('is-open');
-        applyZoom();
     });
 }
 
@@ -892,233 +1049,647 @@ function closePanel() {
     }, 180);
 }
 
-function render() {
-    if (!els.root) {
+function showList() {
+    editing = null;
+    clearPendingUrls();
+    els.root.dataset.view = 'list';
+    renderList();
+}
+
+function openEditor(card) {
+    if (card) {
+        editing = {
+            ...card,
+            images: card.images.map(image => ({ ...image })),
+            originalImages: card.images.map(image => ({ ...image })),
+            entrance: { ...card.entrance },
+        };
+    } else {
+        editing = {
+            id: '',
+            name: '',
+            text: '',
+            images: [],
+            originalImages: [],
+            activeImage: 0,
+            firstMessage: '',
+            entrance: { mode: ENTRANCE_MODES.NATURAL, custom: '' },
+            createdAt: 0,
+            updatedAt: 0,
+        };
+    }
+
+    clearPendingUrls();
+    els.name.value = editing.name || '';
+    els.text.value = editing.text || '';
+    els.entrance.value = editing.entrance?.mode || ENTRANCE_MODES.NATURAL;
+    els.custom.value = editing.entrance?.custom || '';
+    syncEntranceFields();
+    els.delete.hidden = !card;
+    els.imageStory.checked = Boolean(card && isArmedFor(card.id));
+    els.root.dataset.view = 'editor';
+    renderGallery();
+    els.editor.scrollTop = 0;
+}
+
+function setEditorImage(index) {
+    if (!editing || !Number.isInteger(index) || index < 0 || index >= editing.images.length) {
         return;
     }
-    renderFolders();
-    resetGrid();
-    renderArmed();
-    updateCount();
-    applyZoom();
+    editing.activeImage = index;
+    renderGallery();
 }
 
-function updateCount() {
-    els.count.textContent = library.images.length ? String(library.images.length) : '';
+function removeEditorImage(index) {
+    if (!editing || !Number.isInteger(index) || index < 0 || index >= editing.images.length) {
+        return;
+    }
+    editing.images.splice(index, 1);
+    if (editing.activeImage >= editing.images.length) {
+        editing.activeImage = Math.max(0, editing.images.length - 1);
+    }
+    renderGallery();
 }
 
-function renderFolders() {
-    els.folders.textContent = '';
-    const counts = folderCounts();
-    for (const folder of library.folders) {
-        const chip = document.createElement('button');
-        chip.type = 'button';
-        chip.className = `imgdeck-folder${folder.id === library.currentFolderId ? ' is-active' : ''}`;
-        chip.dataset.folderId = folder.id;
-        chip.title = folderEditing ? '点击重命名' : `切到「${folder.name}」`;
+function renderGallery() {
+    if (!els.gallery || !editing) {
+        return;
+    }
+    els.gallery.textContent = '';
 
-        const name = document.createElement('span');
-        name.textContent = folder.name;
-        const count = document.createElement('em');
-        count.textContent = String(counts.get(folder.id) || 0);
-        chip.append(name, count);
+    editing.images.forEach((image, index) => {
+        const tile = document.createElement('button');
+        tile.type = 'button';
+        tile.className = `ttcd-tile${index === editing.activeImage ? ' is-current' : ''}`;
+        tile.dataset.act = 'set-image';
+        tile.dataset.index = String(index);
+        tile.title = index === editing.activeImage ? '当前图片' : '设为当前图片';
 
-        if (folderEditing && folder.id !== DEFAULT_FOLDER_ID) {
-            const remove = document.createElement('span');
-            remove.className = 'imgdeck-folder-x';
-            remove.dataset.act = 'delete-folder';
-            remove.dataset.id = folder.id;
-            remove.title = '删除文件夹';
-            remove.innerHTML = '<i class="fa-solid fa-xmark"></i>';
-            chip.appendChild(remove);
+        const img = new Image();
+        img.alt = '';
+        tile.appendChild(img);
+        imageUrlFor(image).then(url => {
+            if (url && img.isConnected) {
+                img.src = url;
+            }
+        });
+
+        const remove = document.createElement('span');
+        remove.className = 'ttcd-tile-remove';
+        remove.dataset.act = 'remove-image';
+        remove.dataset.index = String(index);
+        remove.title = '移除这张图';
+        remove.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+        tile.appendChild(remove);
+
+        els.gallery.appendChild(tile);
+    });
+
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'ttcd-tile ttcd-tile-add';
+    add.dataset.act = 'pick-images';
+    add.title = '添加图片';
+    add.innerHTML = '<i class="fa-solid fa-plus"></i>';
+    els.gallery.appendChild(add);
+
+    els.galleryCount.textContent = editing.images.length
+        ? `${editing.images.length} 张`
+        : '还没有图片';
+}
+
+/* ------------------------------------------------------------------ *
+ * UI — card list
+ * ------------------------------------------------------------------ */
+
+function renderList() {
+    if (!els.list) {
+        return;
+    }
+    const query = searchQuery;
+    const filtered = cards.filter(card => {
+        if (!query) {
+            return true;
         }
+        return `${card.name}\n${card.text}`.toLowerCase().includes(query);
+    });
 
-        els.folders.appendChild(chip);
+    els.list.textContent = '';
+    for (const card of filtered) {
+        els.list.appendChild(renderCardRow(card));
     }
+
+    els.empty.hidden = cards.length > 0;
+    els.nomatch.hidden = !(cards.length > 0 && filtered.length === 0);
+    if (els.count) {
+        els.count.textContent = cards.length ? String(cards.length) : '';
+    }
+    renderActiveBanner();
+    renderPending();
+    renderSelectBar();
 }
 
-function resetGrid() {
-    if (gridObserver) {
-        gridObserver.disconnect();
-        gridObserver = null;
+function renderCardRow(card) {
+    const isActive = activeCardIds.includes(card.id);
+    const picked = selecting && selectedIds.has(card.id);
+    const row = document.createElement('article');
+    row.className = `ttcd-card${isActive ? ' is-active' : ''}${picked ? ' is-picked' : ''}${selecting ? ' is-selecting' : ''}`;
+    row.dataset.id = card.id;
+
+    const cover = document.createElement('div');
+    cover.className = 'ttcd-cover';
+    const fallback = document.createElement('i');
+    fallback.className = 'fa-solid fa-user';
+    cover.appendChild(fallback);
+    if (card.images.length > 1) {
+        const count = document.createElement('span');
+        count.className = 'ttcd-cover-count';
+        count.textContent = `${Math.min(card.activeImage + 1, card.images.length)}/${card.images.length}`;
+        cover.appendChild(count);
     }
-    els.grid.textContent = '';
-    visibleCount = 0;
-    els.grid.scrollTop = 0;
-    loadMoreTiles();
+
+    const main = document.createElement('div');
+    main.className = 'ttcd-card-main';
+    const nameLine = document.createElement('div');
+    nameLine.className = 'ttcd-card-name';
+    const nameText = document.createElement('span');
+    nameText.textContent = card.name;
+    nameLine.appendChild(nameText);
+    if (selecting) {
+        const pick = document.createElement('span');
+        pick.className = `ttcd-pick${picked ? ' is-picked' : ''}`;
+        pick.innerHTML = picked ? '<i class="fa-solid fa-check"></i>' : '';
+        nameLine.appendChild(pick);
+    }
+    if (isActive) {
+        const badge = document.createElement('span');
+        badge.className = 'ttcd-badge';
+        badge.textContent = '在场';
+        nameLine.appendChild(badge);
+    }
+    if (isArmedFor(card.id)) {
+        const badge = document.createElement('span');
+        badge.className = 'ttcd-badge ttcd-badge-image';
+        badge.textContent = '图待发';
+        nameLine.appendChild(badge);
+    }
+    const isPending = readPendingIds().includes(card.id);
+    if (isPending) {
+        const badge = document.createElement('span');
+        badge.className = 'ttcd-badge ttcd-badge-pending';
+        badge.textContent = '待发';
+        nameLine.appendChild(badge);
+    }
+    const desc = document.createElement('div');
+    desc.className = 'ttcd-card-desc';
+    desc.textContent = previewText(card.text) || '（还没写设定）';
+    main.append(nameLine, desc);
+
+    const actions = document.createElement('div');
+    actions.className = 'ttcd-card-actions';
+    if (!selecting) {
+        const label = isPending ? '取消待发' : (isActive ? '再出场' : '待发');
+        const icon = isPending ? 'fa-hourglass-half' : (isActive ? 'fa-rotate-right' : 'fa-user-plus');
+        const action = isPending ? 'unqueue-card' : (isActive ? 'reenter-card' : 'bring-in');
+        const title = isPending
+            ? '取消这个角色的待发'
+            : (isActive ? '让这张卡再出场一次' : '待发：发下一条消息时注入');
+        const bring = makeButton(label, icon, action, title);
+        bring.classList.add('ttcd-btn-primary');
+        actions.appendChild(bring);
+    }
+
+    if (!selecting && card.images.length > 1) {
+        const cycle = document.createElement('span');
+        cycle.className = 'ttcd-cover-cycle';
+        cycle.dataset.act = 'cycle-image';
+        cycle.title = '换下一张图';
+        cycle.innerHTML = '<i class="fa-solid fa-rotate"></i>';
+        cover.appendChild(cycle);
+    }
+
+    row.append(cover, main, actions);
+    loadCover(cover, card);
+    return row;
 }
 
-function loadMoreTiles() {
-    if (!els.grid) {
+function makeButton(label, icon, action, title) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'ttcd-btn ttcd-btn-small';
+    button.dataset.act = action;
+    button.title = title || label;
+    const iconEl = document.createElement('i');
+    iconEl.className = `fa-solid ${icon}`;
+    const textEl = document.createElement('span');
+    textEl.textContent = label;
+    button.append(iconEl, textEl);
+    return button;
+}
+
+async function loadCover(cover, card) {
+    const url = await imageUrl(card);
+    if (!url || !cover.isConnected) {
         return;
     }
-    const images = imagesIn(library.currentFolderId);
-    if (!images.length) {
-        els.grid.hidden = true;
-        els.empty.hidden = false;
-        els.sentinel.hidden = true;
-        return;
-    }
-
-    els.grid.hidden = false;
-    els.empty.hidden = true;
-    if (els.sentinel.parentNode !== els.grid) {
-        els.grid.appendChild(els.sentinel);
-    }
-
-    const end = Math.min(images.length, visibleCount + PAGE_SIZE);
-    for (let index = visibleCount; index < end; index++) {
-        appendTile(images[index]);
-    }
-    visibleCount = end;
-
-    els.grid.appendChild(els.sentinel);
-    els.sentinel.hidden = visibleCount >= images.length;
-    els.sentinel.textContent = els.sentinel.hidden
-        ? ''
-        : `继续加载（${visibleCount}/${images.length}）`;
-
-    if (!els.sentinel.hidden && 'IntersectionObserver' in window) {
-        if (!gridObserver) {
-            gridObserver = new IntersectionObserver(entries => {
-                if (entries.some(entry => entry.isIntersecting)) {
-                    loadMoreTiles();
-                }
-            }, { root: els.grid, rootMargin: '400px' });
-        }
-        gridObserver.observe(els.sentinel);
-    }
-}
-
-function appendTile(image) {
-    const tile = document.createElement('button');
-    tile.type = 'button';
-    const armed = isArmed(image.id);
-    const lifted = liftedId === image.id;
-    tile.className = `imgdeck-tile${armed ? ' is-armed' : ''}${lifted ? ' is-lifted' : ''}`;
-    tile.dataset.imageId = image.id;
-    tile.title = armed ? '待发：下一条消息带图' : (lifted ? '已抽上来：再点一次设为待发' : '点一下抽上来');
-
     const img = new Image();
-    img.alt = image.name || '';
-    img.loading = 'lazy';
-    img.decoding = 'async';
-    tile.appendChild(img);
-
-    if (armed) {
-        tile.appendChild(makeCheck());
+    img.alt = '';
+    img.src = url;
+    const overlays = Array.from(cover.children).filter(element =>
+        element.classList.contains('ttcd-cover-count') || element.classList.contains('ttcd-cover-cycle'));
+    cover.textContent = '';
+    cover.appendChild(img);
+    for (const overlay of overlays) {
+        cover.appendChild(overlay);
     }
-    if (lifted) {
-        tile.appendChild(makeLiftBadge());
-    }
-
-    const remove = document.createElement('span');
-    remove.className = 'imgdeck-tile-x';
-    remove.dataset.act = 'delete-image';
-    remove.dataset.id = image.id;
-    remove.title = '删除这张图';
-    remove.innerHTML = '<i class="fa-solid fa-xmark"></i>';
-    tile.appendChild(remove);
-
-    els.grid.insertBefore(tile, els.sentinel);
-
-    fillThumb(img, image);
+    cover.classList.add('has-image');
 }
 
-function makeCheck() {
-    const check = document.createElement('span');
-    check.className = 'imgdeck-tile-check';
-    check.innerHTML = '<i class="fa-solid fa-paper-plane"></i>';
-    return check;
-}
-
-function makeLiftBadge() {
-    const badge = document.createElement('span');
-    badge.className = 'imgdeck-tile-lift';
-    badge.innerHTML = '<i class="fa-solid fa-arrow-up"></i>';
-    return badge;
-}
-
-async function fillThumb(img, image) {
-    if (image.thumbFailed) {
-        const fallback = await originalUrl(image);
-        if (fallback && img.isConnected) {
-            img.src = fallback;
-        }
+function renderActiveBanner() {
+    if (!els.active) {
         return;
     }
-    const url = await thumbUrlNow(image);
-    if (url) {
-        if (img.isConnected) {
-            img.src = url;
-        }
+    const cast = activeCast();
+    if (!cast.length) {
+        els.active.hidden = true;
         return;
     }
-    if (image.thumbKey || image.thumbDataUrl) {
+    const names = cast.map(card => card.name).join('、');
+    els.activeName.textContent = names.length > 42 ? `${names.slice(0, 41)}…` : names;
+    els.active.hidden = false;
+}
+
+function renderPending() {
+    if (!els.pending) {
         return;
     }
-    enqueueThumb(image);
-}
-
-function updateSelectionUI() {
-    if (!els.grid) {
+    const ids = readPendingIds();
+    const cast = ids.map(findCard).filter(Boolean);
+    if (ids.length !== cast.length) {
+        writePendingIds(cast.map(card => card.id));
+    }
+    if (!cast.length) {
+        els.pending.hidden = true;
         return;
     }
-    for (const tile of els.grid.querySelectorAll('.imgdeck-tile')) {
-        const armedNow = isArmed(tile.dataset.imageId);
-        const isLifted = tile.dataset.imageId === liftedId;
-        tile.classList.toggle('is-armed', armedNow);
-        tile.classList.toggle('is-lifted', isLifted);
-        tile.title = armedNow
-            ? '待发：下一条消息带图'
-            : (isLifted ? '已抽上来：再点一次设为待发' : '点一下抽上来');
+    const names = cast.map(card => card.name).join('、');
+    els.pendingName.textContent = names.length > 36 ? `${names.slice(0, 35)}…` : names;
+    els.pending.hidden = false;
+}
 
-        const existingCheck = tile.querySelector('.imgdeck-tile-check');
-        if (armedNow && !existingCheck) {
-            tile.appendChild(makeCheck());
-        } else if (!armedNow && existingCheck) {
-            existingCheck.remove();
+function findCard(id) {
+    return cards.find(card => card.id === id) || null;
+}
+
+/* ------------------------------------------------------------------ *
+ * Editing
+ * ------------------------------------------------------------------ */
+
+function makeId() {
+    if (window.crypto?.randomUUID) {
+        return window.crypto.randomUUID();
+    }
+    return `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+}
+
+async function saveEditor() {
+    const name = els.name.value.trim();
+    const text = els.text.value.trim();
+    if (!name) {
+        toast('先给角色起个名字');
+        els.name.focus();
+        return;
+    }
+
+    const isNew = !editing?.id;
+    const id = editing?.id || makeId();
+    const createdKeys = [];
+    const finalImages = [];
+
+    try {
+        for (const image of editing.images) {
+            if (image.blob) {
+                const saved = await saveImageBlob(id, image.blob);
+                createdKeys.push(saved.key);
+                finalImages.push(saved);
+            } else {
+                finalImages.push({
+                    key: image.key || null,
+                    dataUrl: image.dataUrl || null,
+                    mime: image.mime || 'image/png',
+                });
+            }
+        }
+    } catch (error) {
+        console.error('[card-deck] image save failed', error);
+        for (const key of createdKeys) {
+            await deleteImageBlob({ key });
+        }
+        toast(`图片保存失败：${shortError(error)}`);
+        return;
+    }
+
+    let activeImage = Number(editing.activeImage) || 0;
+    activeImage = finalImages.length
+        ? Math.min(Math.max(0, activeImage), finalImages.length - 1)
+        : 0;
+
+    const now = Date.now();
+    const record = {
+        id,
+        name,
+        text,
+        images: finalImages,
+        activeImage,
+        firstMessage: editing?.firstMessage || '',
+        entrance: {
+            mode: els.entrance.value || ENTRANCE_MODES.NATURAL,
+            custom: els.custom.value.trim(),
+        },
+        createdAt: editing?.createdAt || now,
+        updatedAt: now,
+    };
+
+    const index = cards.findIndex(card => card.id === id);
+    if (index >= 0) {
+        cards[index] = record;
+    } else {
+        cards.unshift(record);
+    }
+
+    try {
+        await persistCards();
+    } catch (error) {
+        console.error('[card-deck] persist failed', error);
+        for (const key of createdKeys) {
+            await deleteImageBlob({ key });
+        }
+        toast(`保存失败：${shortError(error)}`);
+        return;
+    }
+
+    for (const old of editing.originalImages || []) {
+        if (old.key && !finalImages.some(image => image.key === old.key)) {
+            await deleteImageBlob(old);
+        }
+    }
+
+    if (activeCardIds.includes(id)) {
+        applyCharacterPrompt(activeCast());
+    }
+
+    if (record.images.length && els.imageStory.checked) {
+        armImage(record, activeImageOf(record), true);
+    } else if (isArmedFor(record.id)) {
+        disarmImageFor(record.id, true);
+    }
+
+    clearPendingUrls();
+    toast(isNew ? '角色卡已保存' : '已更新');
+    showList();
+}
+
+async function deleteEditing() {
+    if (!editing?.id) {
+        return;
+    }
+    const confirmed = await confirmDialog(`删除「${editing.name}」？这个操作不能撤销。`);
+    if (!confirmed) {
+        return;
+    }
+    const card = findCard(editing.id);
+    if (card) {
+        for (const image of card.images) {
+            await deleteImageBlob(image);
+        }
+    }
+    cards = cards.filter(item => item.id !== editing.id);
+    if (readPendingIds().includes(editing.id)) {
+        writePendingIds(readPendingIds().filter(id => id !== editing.id));
+    }
+    if (activeCardIds.includes(editing.id)) {
+        activeCardIds = activeCardIds.filter(id => id !== editing.id);
+        writeActiveIds(activeCardIds);
+        applyCharacterPrompt(activeCast());
+    }
+    if (isArmedFor(editing.id)) {
+        disarmImageFor(editing.id, true);
+    }
+    try {
+        await persistCards();
+    } catch (error) {
+        toast(`删除失败：${shortError(error)}`);
+        return;
+    }
+    toast('已删除');
+    showList();
+}
+
+async function confirmDialog(text) {
+    try {
+        if (ctx?.callGenericPopup && ctx.POPUP_TYPE) {
+            const result = await ctx.callGenericPopup(text, ctx.POPUP_TYPE.CONFIRM);
+            return result === ctx.POPUP_RESULT?.AFFIRMATIVE;
+        }
+    } catch (error) {
+        console.warn('[card-deck] popup failed', error);
+    }
+    return window.confirm(text);
+}
+
+/* ------------------------------------------------------------------ *
+ * Bring the character in
+ * ------------------------------------------------------------------ */
+
+function bringIn(card) {
+    return queueCast([card], false);
+}
+
+function queueCast(cards, withImages = false) {
+    const cast = [...new Map((Array.isArray(cards) ? cards : [cards])
+        .filter(Boolean)
+        .map(card => [card.id, card])).values()];
+    if (!cast.length) {
+        toast('先选至少一个角色');
+        return;
+    }
+    if (!ctx) {
+        toast('酒馆还没就绪，稍后再试');
+        return;
+    }
+    if (!ctx.getCurrentChatId?.()) {
+        toast('先打开一个聊天，再让角色待发');
+        return;
+    }
+
+    const ids = new Set(readPendingIds());
+    for (const card of cast) {
+        ids.add(card.id);
+    }
+    writePendingIds([...ids]);
+
+    if (withImages) {
+        for (const card of cast) {
+            const image = activeImageOf(card);
+            if (image) {
+                armImage(card, image, true);
+            }
+        }
+    }
+
+    if (selecting) {
+        toggleSelectMode(false);
+    }
+    closePanel();
+    renderList();
+    renderPending();
+
+    const names = cast.map(card => card.name).join('、');
+    toast(`已待发：${names}，发下一条消息时注入`);
+}
+
+function removePendingCard(cardId) {
+    const next = readPendingIds().filter(id => id !== cardId);
+    writePendingIds(next);
+    renderPending();
+    renderList();
+    toast('已取消待发');
+}
+
+function clearPending() {
+    if (!readPendingIds().length) {
+        return;
+    }
+    writePendingIds([]);
+    renderPending();
+    renderList();
+    toast('已取消全部待发角色');
+}
+
+function removeActiveCard() {
+    activeCardIds = [];
+    writeActiveIds([]);
+    applyCharacterPrompt([]);
+    clearEntrancePrompt();
+    disarmAllArmed(true);
+    renderActiveBanner();
+    renderList();
+    toast('已撤下全部角色');
+}
+
+async function cycleCardImage(card) {
+    if (!card.images || card.images.length < 2) {
+        return;
+    }
+    card.activeImage = (card.activeImage + 1) % card.images.length;
+    card.updatedAt = Date.now();
+    try {
+        await persistCards();
+    } catch (error) {
+        toast(`换图失败：${shortError(error)}`);
+        return;
+    }
+    renderList();
+    toast(`已换成第 ${card.activeImage + 1}/${card.images.length} 张`);
+}
+
+/* ------------------------------------------------------------------ *
+ * Import
+ * ------------------------------------------------------------------ */
+
+async function importCardFile(file) {
+    try {
+        let card;
+        let blob = null;
+
+        if (file.type === 'image/png' || /\.png$/i.test(file.name)) {
+            const raw = extractPngCard(new Uint8Array(await file.arrayBuffer()));
+            card = normalizeTavernCard(raw);
+            blob = await normalizeImage(file);
+        } else if (file.type === 'application/json' || /\.json$/i.test(file.name)) {
+            const raw = JSON.parse(await file.text());
+            card = normalizeTavernCard(raw);
+        } else if (/\.charx$/i.test(file.name)) {
+            toast('暂不支持 .charx，请先导出 PNG 或 JSON 再导入');
+            return;
+        } else {
+            toast('只支持 PNG 和 JSON 角色卡');
+            return;
         }
 
-        const existingLift = tile.querySelector('.imgdeck-tile-lift');
-        if (isLifted && !existingLift) {
-            tile.appendChild(makeLiftBadge());
-        } else if (!isLifted && existingLift) {
-            existingLift.remove();
+        const id = makeId();
+        const now = Date.now();
+        const image = blob ? await saveImageBlob(id, blob) : null;
+        cards.unshift({
+            id,
+            name: card.name,
+            text: card.text,
+            images: image ? [image] : [],
+            activeImage: 0,
+            firstMessage: card.firstMessage || '',
+            entrance: { mode: ENTRANCE_MODES.NATURAL, custom: '' },
+            createdAt: now,
+            updatedAt: now,
+        });
+        await persistCards();
+        showList();
+        toast(`已导入「${card.name}」`);
+    } catch (error) {
+        console.error('[card-deck] import failed', error);
+        toast(`导入失败：${shortError(error)}`);
+    }
+}
+
+/* ------------------------------------------------------------------ *
+ * Settings drawer
+ * ------------------------------------------------------------------ */
+
+function mountSettingsPanel() {
+    whenElement('#extensions_settings2', host => {
+        if (!host || document.getElementById('ttcd-settings-block')) {
+            return;
         }
-    }
-    renderArmed();
+        const block = document.createElement('div');
+        block.id = 'ttcd-settings-block';
+        block.className = 'extension_container ttcd-settings-block';
+        block.innerHTML = `
+<div class="inline-drawer">
+    <div class="inline-drawer-toggle inline-drawer-header">
+        <b>角色卡小库</b>
+        <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+    </div>
+    <div class="inline-drawer-content">
+        <small class="ttcd-note">待发的角色会在你发送下一条消息时注入，不再需要额外设置。</small>
+        <div class="menu_button menu_button_icon" id="ttcd-open-from-settings">
+            <i class="fa-solid fa-id-card"></i><span>打开角色卡面板</span>
+        </div>
+        <small class="ttcd-note">角色卡只会注入给 AI，不会变成聊天里的消息。AI 是剧情叙述者，不会代入角色演。关掉上面的选项后，「上场」只做注入，等你下次发言时角色再出场。</small>
+    </div>
+</div>`;
+        host.appendChild(block);
+
+        block.querySelector('#ttcd-open-from-settings').addEventListener('click', openPanel);
+    });
 }
 
-function renderArmed() {
-    const count = armedIds.length;
-    els.armed.hidden = count === 0;
-    if (count && els.armedText) {
-        els.armedText.textContent = count === 1
-            ? '下一条消息会带上这张图'
-            : `下一条消息会带上这 ${count} 张图`;
-    }
-}
-
-function setFabVisible(visible) {
-    const fab = document.getElementById('imgdeck-fab');
-    if (fab) {
-        fab.classList.toggle('is-hidden', !visible);
-    }
-}
+/* ------------------------------------------------------------------ *
+ * Entry points
+ * ------------------------------------------------------------------ */
 
 function mountFloatingButton() {
-    if (document.getElementById('imgdeck-fab')) {
+    if (document.getElementById('ttcd-fab')) {
         return;
     }
     const button = document.createElement('div');
-    button.id = 'imgdeck-fab';
-    button.className = 'imgdeck-fab';
-    button.title = '图片库';
+    button.id = 'ttcd-fab';
+    button.className = 'ttcd-fab';
+    button.title = '角色卡小库';
     button.setAttribute('role', 'button');
-    button.setAttribute('aria-label', '打开图片库');
+    button.setAttribute('aria-label', '打开角色卡小库');
     button.tabIndex = 0;
-    button.innerHTML = '<i class="fa-solid fa-images"></i>';
+    const icon = document.createElement('i');
+    icon.className = 'fa-solid fa-id-card';
+    button.appendChild(icon);
     button.addEventListener('click', openPanel);
     button.addEventListener('keydown', event => {
         if (event.key === 'Enter' || event.key === ' ') {
@@ -1129,232 +1700,33 @@ function mountFloatingButton() {
     document.body.appendChild(button);
 }
 
-/* ------------------------------------------------------------------ *
- * Folders
- * ------------------------------------------------------------------ */
-
-function selectFolder(folderId) {
-    liftedId = null;
-    library.currentFolderId = folderId;
-    persistLibrary().catch(error => console.warn('[image-deck] save failed', error));
-    render();
+function setFabVisible(visible) {
+    const fab = document.getElementById('ttcd-fab');
+    if (fab) {
+        fab.classList.toggle('is-hidden', !visible);
+    }
 }
 
-async function createFolder() {
-    const name = await promptText('文件夹名字', '新文件夹');
-    if (!name) {
-        return;
-    }
-    const folder = { id: makeId(), name: name.slice(0, 48) };
-    library.folders.push(folder);
-    library.currentFolderId = folder.id;
-    await persistLibrary();
-    render();
-    toast(`已新建「${folder.name}」`);
-}
+function mountEntryPoints() {
+    mountFloatingButton();
 
-async function renameFolder(folder) {
-    const name = await promptText('重命名文件夹', folder.name);
-    if (!name || name === folder.name) {
-        return;
-    }
-    folder.name = name.slice(0, 48);
-    await persistLibrary();
-    renderFolders();
-}
-
-async function deleteFolderConfirmed(folder) {
-    if (folder.id === DEFAULT_FOLDER_ID) {
-        return;
-    }
-    const confirmed = await confirmDialog(`删除文件夹「${folder.name}」？里面的图片会移到「默认」。`);
-    if (!confirmed) {
-        return;
-    }
-    for (const image of library.images) {
-        if (image.folderId === folder.id) {
-            image.folderId = DEFAULT_FOLDER_ID;
+    whenElement('#extensionsMenu', menu => {
+        if (!menu || document.getElementById('ttcd-menu-item')) {
+            return;
         }
-    }
-    library.folders = library.folders.filter(item => item.id !== folder.id);
-    if (library.currentFolderId === folder.id) {
-        library.currentFolderId = DEFAULT_FOLDER_ID;
-    }
-    await persistLibrary();
-    render();
-    toast('文件夹已删除，图片移到了「默认」');
-}
-
-/* ------------------------------------------------------------------ *
- * Import — store originals fast, thumbnails fill in later
- * ------------------------------------------------------------------ */
-
-async function onFilesPicked() {
-    const files = Array.from(els.fileInput.files || []);
-    els.fileInput.value = '';
-    if (!files.length) {
-        return;
-    }
-
-    const folderId = library.currentFolderId;
-    let added = 0;
-    let failed = 0;
-    showProgress(0, files.length);
-
-    for (let index = 0; index < files.length; index++) {
-        const file = files[index];
-        try {
-            const record = await createRecord(file, folderId);
-            library.images.push(record);
-            added += 1;
-        } catch (error) {
-            console.error('[image-deck] add image failed', error);
-            failed += 1;
-        }
-
-        if ((index + 1) % 8 === 0 || index === files.length - 1) {
-            await persistLibrary();
-        }
-        showProgress(index + 1, files.length);
-        await nextFrame();
-    }
-
-    await persistLibrary();
-    resetGrid();
-    renderFolders();
-    updateCount();
-
-    if (failed) {
-        toast(`已添加 ${added} 张，${failed} 张失败`);
-    } else {
-        toast(`已添加 ${added} 张图片`);
-    }
-}
-
-async function createRecord(file, folderId) {
-    const mime = file.type || 'image/png';
-    const id = makeId();
-    let key = null;
-    let dataUrl = null;
-
-    if (store) {
-        key = `${nextKey()}.${extFromMime(mime)}`;
-        await store.setBlob({ namespace: NS, key, data: file });
-    } else {
-        dataUrl = await blobToDataUrl(file);
-    }
-
-    return {
-        id,
-        folderId,
-        key,
-        dataUrl,
-        thumbKey: null,
-        thumbDataUrl: null,
-        thumbFailed: false,
-        mime,
-        name: String(file.name || '图片').slice(0, 80),
-        createdAt: Date.now(),
-    };
-}
-
-function showProgress(done, total) {
-    if (!els.toast) {
-        return;
-    }
-    els.toast.hidden = false;
-    els.toast.classList.add('is-visible');
-    els.toast.textContent = `正在添加 ${done}/${total}…`;
-    window.clearTimeout(toastTimer);
-}
-
-function nextFrame() {
-    return new Promise(resolve => {
-        if (typeof window.requestAnimationFrame === 'function') {
-            window.requestAnimationFrame(() => resolve());
-        } else {
-            window.setTimeout(resolve, 16);
-        }
+        const item = document.createElement('div');
+        item.id = 'ttcd-menu-item';
+        item.className = 'list-group-item flex-container flexGap5 interactable';
+        const icon = document.createElement('i');
+        icon.className = 'fa-solid fa-id-card';
+        const label = document.createElement('span');
+        label.textContent = '角色卡小库';
+        item.append(icon, label);
+        item.addEventListener('click', () => {
+            openPanel();
+        });
+        menu.appendChild(item);
     });
-}
-
-/* ------------------------------------------------------------------ *
- * Delete
- * ------------------------------------------------------------------ */
-
-async function deleteImageConfirmed(image) {
-    const confirmed = await confirmDialog('删除这张图片？这个操作不能撤销。');
-    if (!confirmed) {
-        return;
-    }
-    if (store) {
-        if (image.key) {
-            try {
-                await store.deleteBlob({ namespace: NS, key: image.key });
-                originalUrlCache.delete(image.key);
-            } catch (error) {
-                console.warn('[image-deck] blob delete failed', error);
-            }
-        }
-        if (image.thumbKey) {
-            try {
-                await store.deleteBlob({ namespace: NS, key: image.thumbKey });
-                thumbUrlCache.delete(image.thumbKey);
-            } catch (error) {
-                console.warn('[image-deck] thumb delete failed', error);
-            }
-        }
-    }
-    library.images = library.images.filter(item => item.id !== image.id);
-    if (isArmed(image.id)) {
-        armedIds = armedIds.filter(id => id !== image.id);
-        writeArmedIds(armedIds);
-    }
-    await persistLibrary();
-    render();
-    toast('图片已删除');
-}
-
-/* ------------------------------------------------------------------ *
- * Upload — resize only when sending a huge file
- * ------------------------------------------------------------------ */
-
-async function uploadImage(image) {
-    const cacheKey = image.key || image.id;
-    if (uploadCache.has(cacheKey)) {
-        return uploadCache.get(cacheKey);
-    }
-    let blob = await imageBlob(image);
-    if (!blob) {
-        throw new Error('图片读取失败');
-    }
-    if (blob.size > UPLOAD_MAX_BYTES) {
-        const smaller = await resizeBlob(blob, UPLOAD_MAX_EDGE, 0.85);
-        if (smaller) {
-            blob = smaller;
-        }
-    }
-    const response = await fetch('/api/images/upload', {
-        method: 'POST',
-        headers: ctx?.getRequestHeaders
-            ? ctx.getRequestHeaders()
-            : { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            image: await blobToBase64(blob),
-            format: extFromMime(blob.type),
-            ch_name: 'image-deck',
-            filename: `img_${image.id}`,
-        }),
-    });
-    if (!response.ok) {
-        throw new Error(`上传图片失败（HTTP ${response.status}）`);
-    }
-    const data = await response.json().catch(() => null);
-    if (!data?.path) {
-        throw new Error('上传图片失败（没有返回路径）');
-    }
-    uploadCache.set(cacheKey, data.path);
-    return data.path;
 }
 
 /* ------------------------------------------------------------------ *
@@ -1363,17 +1735,6 @@ async function uploadImage(image) {
 
 async function onMessageSent(messageId) {
     if (!ctx) {
-        return;
-    }
-    const ids = readArmedIds();
-    if (!ids.length) {
-        return;
-    }
-    const images = ids
-        .map(id => library.images.find(item => item.id === id))
-        .filter(Boolean);
-    if (!images.length) {
-        clearArmed(true);
         return;
     }
 
@@ -1385,34 +1746,106 @@ async function onMessageSent(messageId) {
         return;
     }
 
-    const media = [];
-    let failed = 0;
-    for (const image of images) {
-        try {
-            const url = await uploadImage(image);
-            media.push({ url, type: 'image', title: image.name, source: 'upload' });
-        } catch (error) {
-            console.error('[image-deck] attaching image failed', error);
-            failed += 1;
+    /* characters that were queued as pending are injected with this message */
+    const pendingIds = readPendingIds();
+    if (pendingIds.length) {
+        const cast = pendingIds.map(findCard).filter(Boolean);
+        if (cast.length) {
+            const inputCard = cast.find(card => card.entrance?.mode === ENTRANCE_MODES.INPUT);
+            const direction = inputCard ? String(message.mes || '') : '';
+            const mode = cast.length === 1
+                ? (cast[0].entrance?.mode || ENTRANCE_MODES.NATURAL)
+                : (inputCard ? ENTRANCE_MODES.INPUT : ENTRANCE_MODES.NATURAL);
+            const custom = cast.length === 1 ? (cast[0].entrance?.custom || '') : '';
+            const instruction = buildCastEntranceInstruction(cast, mode, custom, direction);
+            try {
+                ctx.setExtensionPrompt(
+                    KEY_ENTRANCE,
+                    instruction,
+                    POSITION_IN_CHAT,
+                    ENTRANCE_DEPTH,
+                    false,
+                    ROLE_SYSTEM,
+                );
+            } catch (error) {
+                console.warn('[card-deck] injecting pending entrance failed', error);
+            }
+
+            activeCardIds = cast.map(card => card.id);
+            writeActiveIds(activeCardIds);
+            applyCharacterPrompt(cast);
+            writePendingIds([]);
+            renderActiveBanner();
+            renderPending();
+            renderList();
+
+            const names = cast.map(card => card.name).join('、');
+            toast(`已注入：${names}`);
+        } else {
+            writePendingIds([]);
         }
     }
 
-    if (media.length) {
-        message.extra = message.extra || {};
-        const existing = Array.isArray(message.extra.media) ? message.extra.media : [];
-        message.extra.media = [...existing, ...media];
-        message.extra.inline_image = true;
-        await ctx.saveChat?.();
-        if (ctx.powerUserSettings?.media_inlining === false) {
-            toast(`已带上 ${media.length} 张图，但「媒体内联」关着，模型可能看不到`);
-        } else {
-            toast(`已带上 ${media.length} 张图`);
+    /* images armed for the next message */
+    const armed = readArmedImages();
+    if (!armed.length) {
+        return;
+    }
+
+    const media = [];
+    const seenCards = new Set();
+    for (const entry of armed) {
+        if (seenCards.has(entry.cardId)) {
+            continue;
+        }
+        seenCards.add(entry.cardId);
+        const card = findCard(entry.cardId);
+        if (!card) {
+            continue;
+        }
+        let image = null;
+        if (entry.imageKey) {
+            image = card.images.find(item => item.key === entry.imageKey) || null;
+        }
+        if (!image && Number.isInteger(entry.imageIndex)) {
+            image = card.images[entry.imageIndex] || null;
+        }
+        if (!image) {
+            image = activeImageOf(card);
+        }
+        if (!image) {
+            continue;
+        }
+        try {
+            const url = await uploadImageFor(card, image);
+            media.push({ url, type: 'image', title: card.name, source: 'upload' });
+        } catch (error) {
+            console.warn('[card-deck] uploading character image failed', error);
         }
     }
-    if (failed) {
-        toast(`有 ${failed} 张没带上`);
+
+    if (!media.length) {
+        toast('图片没带上：读取或上传失败了');
+        disarmAllArmed(true);
+        return;
     }
-    clearArmed(true);
+
+    message.extra = message.extra || {};
+    const existing = Array.isArray(message.extra.media) ? message.extra.media : [];
+    message.extra.media = [...existing, ...media];
+    message.extra.inline_image = true;
+    try {
+        await ctx.saveChat?.();
+        if (ctx.powerUserSettings?.media_inlining === false) {
+            toast('图片已随消息发出，但「媒体内联」关着，模型可能看不到');
+        } else {
+            toast(media.length > 1 ? `已带上 ${media.length} 张图` : '图片已随这条消息发给 AI');
+        }
+    } catch (error) {
+        console.warn('[card-deck] saveChat failed', error);
+    } finally {
+        disarmAllArmed(true);
+    }
 }
 
 /* ------------------------------------------------------------------ *
@@ -1426,52 +1859,32 @@ function bindChatEvents() {
     try {
         if (ctx.eventTypes?.CHAT_CHANGED) {
             ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => {
-                window.setTimeout(syncArmed, 250);
+                window.setTimeout(syncActiveCast, 250);
+            });
+        }
+        if (ctx.eventTypes?.MESSAGE_RECEIVED) {
+            ctx.eventSource.on(ctx.eventTypes.MESSAGE_RECEIVED, () => {
+                clearEntrancePrompt();
             });
         }
         if (ctx.eventTypes?.MESSAGE_SENT) {
             ctx.eventSource.on(ctx.eventTypes.MESSAGE_SENT, onMessageSent);
         }
     } catch (error) {
-        console.warn('[image-deck] binding chat events failed', error);
+        console.warn('[card-deck] binding chat events failed', error);
     }
 }
 
 /* ------------------------------------------------------------------ *
- * Dialogs / toast
+ * Toast
  * ------------------------------------------------------------------ */
-
-async function promptText(title, defaultValue = '') {
-    try {
-        if (ctx?.callGenericPopup && ctx.POPUP_TYPE && ctx.POPUP_TYPE.INPUT !== undefined) {
-            const result = await ctx.callGenericPopup(title, ctx.POPUP_TYPE.INPUT, defaultValue);
-            return typeof result === 'string' ? result.trim() : '';
-        }
-    } catch (error) {
-        console.warn('[image-deck] input popup failed', error);
-    }
-    const result = window.prompt(title, defaultValue);
-    return String(result || '').trim();
-}
-
-async function confirmDialog(text) {
-    try {
-        if (ctx?.callGenericPopup && ctx.POPUP_TYPE) {
-            const result = await ctx.callGenericPopup(text, ctx.POPUP_TYPE.CONFIRM);
-            return result === ctx.POPUP_RESULT?.AFFIRMATIVE;
-        }
-    } catch (error) {
-        console.warn('[image-deck] confirm popup failed', error);
-    }
-    return window.confirm(text);
-}
 
 function toast(message) {
     if (!els.toast || els.root?.hidden) {
         if (window.toastr?.info) {
             window.toastr.info(message);
         } else {
-            console.log('[image-deck]', message);
+            console.log('[card-deck]', message);
         }
         return;
     }

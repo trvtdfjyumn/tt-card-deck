@@ -1,11 +1,11 @@
 {
-    "display_name": "图片库",
-    "loading_order": 51,
+    "display_name": "角色卡小库",
+    "loading_order": 50,
     "requires": [],
     "optional": [],
     "js": "index.js",
     "css": "style.css",
-    "author": "image-deck",
+    "author": "card-deck",
     "version": "0.8.0",
     "homePage": ""
 }
