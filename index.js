@@ -110,6 +110,24 @@ function waitFor(getter, timeout = 15000, step = 100) {
     });
 }
 
+/**
+ * Refresh the cached context on demand. Hosts may replace chat_metadata
+ * (and other context fields) when a chat is reloaded or messages are reset,
+ * so anything that reads or writes per-chat state must use the latest one.
+ */
+function liveCtx() {
+    try {
+        const fresh = window.SillyTavern?.getContext?.();
+        if (fresh) {
+            ctx = fresh;
+            return fresh;
+        }
+    } catch (error) {
+        console.warn('[card-deck] refreshing context failed', error);
+    }
+    return ctx;
+}
+
 function whenElement(selector, callback, tries = 120) {
     const element = document.querySelector(selector);
     if (element) {
@@ -280,7 +298,7 @@ async function persistSettings() {
 
 function readActiveIds() {
     try {
-        const extension = ctx?.chatMetadata?.extensions?.[NS];
+        const extension = liveCtx()?.chatMetadata?.extensions?.[NS];
         let ids = extension?.activeCardIds;
         if (!Array.isArray(ids)) {
             ids = extension?.activeCardId ? [extension.activeCardId] : [];
@@ -292,7 +310,8 @@ function readActiveIds() {
 }
 
 function writeActiveIds(ids) {
-    const metadata = ctx?.chatMetadata;
+    const context = liveCtx();
+    const metadata = context?.chatMetadata;
     if (!metadata) {
         return;
     }
@@ -308,7 +327,7 @@ function writeActiveIds(ids) {
         activeCardIds: [...new Set(ids)].filter(Boolean),
     };
     try {
-        (ctx.saveMetadataDebounced || ctx.saveMetadata)?.();
+        (context.saveMetadataDebounced || context.saveMetadata)?.();
     } catch (error) {
         console.warn('[card-deck] saving chat metadata failed', error);
     }
@@ -316,7 +335,7 @@ function writeActiveIds(ids) {
 
 function readPendingIds() {
     try {
-        const extension = ctx?.chatMetadata?.extensions?.[NS];
+        const extension = liveCtx()?.chatMetadata?.extensions?.[NS];
         const ids = extension?.pendingCardIds;
         return Array.isArray(ids)
             ? [...new Set(ids.filter(id => typeof id === 'string' && id))]
@@ -327,7 +346,8 @@ function readPendingIds() {
 }
 
 function writePendingIds(ids) {
-    const metadata = ctx?.chatMetadata;
+    const context = liveCtx();
+    const metadata = context?.chatMetadata;
     if (!metadata) {
         return;
     }
@@ -342,7 +362,7 @@ function writePendingIds(ids) {
         pendingCardIds: [...new Set(Array.isArray(ids) ? ids : [])].filter(Boolean),
     };
     try {
-        (ctx.saveMetadataDebounced || ctx.saveMetadata)?.();
+        (context.saveMetadataDebounced || context.saveMetadata)?.();
     } catch (error) {
         console.warn('[card-deck] saving pending cast failed', error);
     }
@@ -350,7 +370,7 @@ function writePendingIds(ids) {
 
 function readArmedImages() {
     try {
-        const extension = ctx?.chatMetadata?.extensions?.[NS];
+        const extension = liveCtx()?.chatMetadata?.extensions?.[NS];
         let list = extension?.armedImages;
         if (!Array.isArray(list)) {
             list = extension?.armedImage && typeof extension.armedImage === 'object'
@@ -364,7 +384,8 @@ function readArmedImages() {
 }
 
 function writeArmedImages(list) {
-    const metadata = ctx?.chatMetadata;
+    const context = liveCtx();
+    const metadata = context?.chatMetadata;
     if (!metadata) {
         return;
     }
@@ -380,7 +401,7 @@ function writeArmedImages(list) {
         armedImages: Array.isArray(list) ? list : [],
     };
     try {
-        (ctx.saveMetadataDebounced || ctx.saveMetadata)?.();
+        (context.saveMetadataDebounced || context.saveMetadata)?.();
     } catch (error) {
         console.warn('[card-deck] saving armed images failed', error);
     }
@@ -463,12 +484,13 @@ function activeCast() {
  * ------------------------------------------------------------------ */
 
 function applyCharacterPrompt(cards) {
-    if (!ctx?.setExtensionPrompt) {
+    const context = liveCtx();
+    if (!context?.setExtensionPrompt) {
         return;
     }
     const list = (Array.isArray(cards) ? cards : [cards]).filter(Boolean);
     try {
-        ctx.setExtensionPrompt(
+        context.setExtensionPrompt(
             KEY_CHARACTER,
             list.length ? buildCastBlock(list) : '',
             list.length ? POSITION_IN_CHAT : -1,
@@ -481,9 +503,23 @@ function applyCharacterPrompt(cards) {
     }
 }
 
+/**
+ * Put the current cast back into the extension prompt. Hosts clear
+ * extension_prompts when story messages are reset or the chat is reloaded;
+ * calling this restores the character profiles before the next generation.
+ */
+function reinjectActiveCast() {
+    const ids = readActiveIds();
+    const cast = ids.map(findCard).filter(Boolean);
+    activeCardIds = cast.map(card => card.id);
+    applyCharacterPrompt(cast);
+    renderActiveBanner();
+    return cast;
+}
+
 function clearEntrancePrompt() {
     try {
-        ctx?.setExtensionPrompt?.(KEY_ENTRANCE, '', -1, 0, false, ROLE_SYSTEM);
+        liveCtx()?.setExtensionPrompt?.(KEY_ENTRANCE, '', -1, 0, false, ROLE_SYSTEM);
     } catch (error) {
         console.warn('[card-deck] clearing entrance prompt failed', error);
     }
@@ -2076,6 +2112,11 @@ function bindChatEvents() {
                 window.setTimeout(syncActiveCast, 250);
             });
         }
+        if (ctx.eventTypes?.CHAT_LOADED) {
+            ctx.eventSource.on(ctx.eventTypes.CHAT_LOADED, () => {
+                window.setTimeout(syncActiveCast, 0);
+            });
+        }
         if (ctx.eventTypes?.MESSAGE_RECEIVED) {
             ctx.eventSource.on(ctx.eventTypes.MESSAGE_RECEIVED, () => {
                 clearEntrancePrompt();
@@ -2083,6 +2124,20 @@ function bindChatEvents() {
         }
         if (ctx.eventTypes?.MESSAGE_SENT) {
             ctx.eventSource.on(ctx.eventTypes.MESSAGE_SENT, onMessageSent);
+        }
+        if (ctx.eventTypes?.MESSAGE_DELETED) {
+            ctx.eventSource.on(ctx.eventTypes.MESSAGE_DELETED, () => {
+                // 玩家回退 / 重置剧情消息后，宿主可能已经清掉扩展提示，
+                // 这里把在场角色的资料重新注入一遍。
+                window.setTimeout(reinjectActiveCast, 0);
+            });
+        }
+        if (ctx.eventTypes?.GENERATION_STARTED) {
+            ctx.eventSource.on(ctx.eventTypes.GENERATION_STARTED, () => {
+                // 每次生成前兜底确认一次：不管消息重置、重新加载把
+                // extension_prompts 清了多少次，角色资料都会补回来。
+                reinjectActiveCast();
+            });
         }
     } catch (error) {
         console.warn('[card-deck] binding chat events failed', error);
